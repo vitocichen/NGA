@@ -9,9 +9,15 @@ const PRESETS = [
 const BATCH_PAGES = 2;
 const MAX_AUTO_PAGES = 40;
 const PREFETCH_PX = 900;
+const DEFAULT_FID = "510567";
+// 接口里子版面返回的是上级版面名（如「杂谈」），常用的这里写死显示名
+const FORUM_NAMES = { "510567": "[股市]技术分析" };
+// 每次打开都回到这帖。上次点进别的帖会写进 live_tid，下次启动就会离开默认帖，返回也跟着去了那个帖的版面。
+const HOME_TID = PRESETS[0].tid;
+const THREAD_BOARDS = { [HOME_TID]: DEFAULT_FID };
 
 const st = {
-  tid: localStorage.getItem("live_tid") || PRESETS[0].tid,
+  tid: HOME_TID,
   mode: "all",
   authorid: null,
   user: null,
@@ -28,7 +34,7 @@ const st = {
   refreshedAt: 0,
   autoTimer: null,
   view: "thread",
-  fid: "",
+  fid: DEFAULT_FID,
   backs: [],
 };
 let names = {};
@@ -146,10 +152,8 @@ function normalize(d) {
 }
 
 // ---------- 版面帖子列表 ----------
-const DEFAULT_FID = "510567";
-// 接口里子版面返回的是上级版面名（如「杂谈」），常用的这里写死显示名
-const FORUM_NAMES = { "510567": "[股市]技术分析" };
-const lst = { fid: localStorage.getItem("live_fid") || DEFAULT_FID, forum: "", topics: new Map(), page: 0,
+// 不沿用上次的 live_fid：点进别的版再退出后，那个版面号会留下，返回就找不到默认帖
+const lst = { fid: DEFAULT_FID, forum: "", topics: new Map(), page: 0,
   pages: 1, loading: false, scrollY: 0, refreshedAt: 0, loaded: false };
 
 function decodeEntities(s) {
@@ -250,7 +254,6 @@ async function refreshList() {
 async function showList(fid) {
   if (fid && fid !== lst.fid) {
     Object.assign(lst, { fid, forum: "", topics: new Map(), page: 0, pages: 1, loaded: false, scrollY: 0 });
-    localStorage.setItem("live_fid", fid);
   }
   st.threadScroll = window.scrollY;
   showView("list");
@@ -372,7 +375,7 @@ async function start() {
     st.topic = { tid: st.tid, title: d.title || (same ? st.topic.title : ""), author: d.author || (same ? st.topic.author : ""),
       authorid: d.authorid || (same ? st.topic.authorid : ""), rows: d.rows };
     st.per = d.per;
-    if (d.fid) st.fid = d.fid;
+    st.fid = THREAD_BOARDS[String(st.tid)] || d.fid || st.fid;
     rememberThread(st.tid, d.title);
     st.lastPage = st.loPage = st.hiPage = d.page;
     addPosts(d);
@@ -596,9 +599,25 @@ function setTitle(title) {
 function rememberThread(tid, title) {
   if (title && tid === st.tid) setTitle(title);
 }
+// 清掉上次误入的帖子号和版面号，下次打开仍是默认帖和它所在的版
+function resetHome() {
+  try {
+    localStorage.setItem("live_tid", HOME_TID);
+    localStorage.setItem("live_fid", DEFAULT_FID);
+  } catch (e) { /* 隐私模式写不了时忽略 */ }
+}
+// 返回：默认帖固定回技术分析版；从版面点进来的回那个列表；从别的帖链过来、还没打开过列表的，直接回默认帖
+function backFromThread() {
+  if (String(st.tid) === HOME_TID) return showList(DEFAULT_FID);
+  if (lst.loaded) return showList(lst.fid);
+  openThread(HOME_TID);
+}
 function openThread(tid) {
-  st.tid = tid;
-  localStorage.setItem("live_tid", tid);
+  st.tid = String(tid);
+  if (st.tid === HOME_TID) {
+    st.fid = DEFAULT_FID;
+    resetHome();
+  }
   showView("thread");
   setMode("all");
   setTitle();
@@ -746,7 +765,7 @@ function openUserHome(u, kind = "topics") {
 }
 
 function leaveUserHome() {
-  if (uh.from === "list") return showList(st.fid || lst.fid);
+  if (uh.from === "list") return showList(lst.fid || DEFAULT_FID);
   showView("thread");
   window.scrollTo(0, st.threadScroll || 0);
 }
@@ -853,8 +872,8 @@ async function pidPage(pid) {
 
 async function openPostAt(tid, pid) {
   const back = homeBack();
-  st.tid = tid;
-  localStorage.setItem("live_tid", tid);
+  st.tid = String(tid);
+  if (st.tid === HOME_TID) st.fid = DEFAULT_FID;
   showView("thread");
   setMode("all");
   setTitle();
@@ -870,7 +889,7 @@ async function openPostAt(tid, pid) {
     if (gen !== st.gen) return;
     st.topic = { tid, title: d.title, author: d.author, authorid: d.authorid, rows: d.rows };
     st.per = d.per;
-    if (d.fid) st.fid = d.fid;
+    st.fid = THREAD_BOARDS[String(tid)] || d.fid || st.fid;
     rememberThread(tid, d.title);
     addPosts(d);
     Object.assign(st, { loPage: d.page, hiPage: d.page, lastPage: d.pages, done: d.page <= 1, jump: d.page < d.pages,
@@ -1053,7 +1072,7 @@ window.__androidBack = () => {
     return true;
   }
   if (st.view === "user") { leaveUserHome(); return true; }
-  if (st.view === "thread") { showList(st.fid || lst.fid); return true; }
+  if (st.view === "thread") { backFromThread(); return true; }
   return false;
 };
 
@@ -1099,9 +1118,54 @@ function bindPull() {
 }
 
 // ---------- 事件 ----------
+// 帖子里的链接如果直接跳走，Scriptable 的 WebView 会整页换成 NGA 官网，系统返回就进了上级版面（杂谈），默认帖不在那里
+function bindNgaLinks() {
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest && e.target.closest("a[href]");
+    if (!a) return;
+    let u;
+    try { u = new URL(a.getAttribute("href"), "https://bbs.nga.cn/"); } catch (err) { return; }
+    const host = u.hostname;
+    if (!/(^|\.)nga\.cn$/.test(host) && !host.endsWith("ngabbs.com") && !host.endsWith("ngacn.cc")) return;
+    const file = u.pathname.split("/").pop();
+    if (file === "thread.php") {
+      const fid = u.searchParams.get("fid");
+      if (!fid) return;
+      e.preventDefault();
+      e.stopPropagation();
+      showList(fid);
+      return;
+    }
+    if (file !== "read.php") return;
+    const tid = u.searchParams.get("tid") || a.dataset.jtid || "";
+    const pid = u.searchParams.get("pid") || (a.dataset.jpid && a.dataset.jpid !== "0" ? a.dataset.jpid : "");
+    // 同帖引用仍走原来的 jumpTo
+    if (a.classList.contains("qjump") && (!tid || tid === String(st.tid))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (tid && tid !== String(st.tid)) {
+      if (pid) openPostAt(tid, pid);
+      else openThread(tid);
+      return;
+    }
+    if (!pid) return;
+    const el = postByPid(pid);
+    if (el) flashPost(el);
+    else {
+      const page = parseInt(a.dataset.jpage, 10);
+      if (page) jumpTo({ pid, page });
+    }
+  }, true);
+}
+
 function bind() {
+  bindNgaLinks();
   $$(".menuBtn").forEach((b) => b.onclick = () => { checkAccount(); $("#menuPanel").classList.remove("hidden"); });
-  $("#backBtn").onclick = () => showList(st.fid || lst.fid);
+  $("#backBtn").onclick = () => backFromThread();
+  $("#homeThread").onclick = () => {
+    $("#menuPanel").classList.add("hidden");
+    openThread(HOME_TID);
+  };
   $("#listFeed").addEventListener("click", (e) => {
     const t = e.target.closest(".topic[data-tid]");
     if (!t) return;
@@ -1207,6 +1271,13 @@ function bind() {
       e.preventDefault();
       return jumpTo(t);
     }
+    const box = e.target.closest("[data-jtid]");
+    if (box && box.dataset.jtid && box.dataset.jtid !== String(st.tid)) {
+      e.preventDefault();
+      const pid = box.dataset.jpid;
+      if (pid && pid !== "0") return openPostAt(box.dataset.jtid, pid);
+      return openThread(box.dataset.jtid);
+    }
     const img = e.target.closest(".pimg");
     if (img) {
       $("#lightbox img").src = img.src;
@@ -1219,6 +1290,7 @@ function bind() {
 }
 
 (async function init() {
+  resetHome();
   bind();
   bindUserHome();
   setTitle();
