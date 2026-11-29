@@ -45,6 +45,17 @@ class NgaError(Exception):
     pass
 
 
+WRONG_THREAD = "NGA 返回了别的帖子（NGA 登录状态下的问题），稍后再试，或退出登录用游客身份看"
+
+
+def _num(s):
+    try:
+        v = float(s)
+        return v if v == v else None
+    except (TypeError, ValueError):
+        return None
+
+
 class NgaRateLimited(NgaError):
     def __init__(self, seconds):
         self.retry = max(1, int(seconds + 0.999))
@@ -236,16 +247,28 @@ class NgaClient:
                 if data["page"] < data["pages"] or time.time() - saved_at < LAST_PAGE_TTL:
                     return data
 
-        url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11"
-        if authorid:
-            url += f"&authorid={authorid}"
-        try:
-            data = self._normalize(self._fetch_json(url), tid)
-        except NgaError as e:
-            # 只看楼主时 NGA 的 JSON 输出会在中途截断（每页固定位置），HTML 版完整
-            if "无法解析" not in str(e):
-                raise
-            data = self._page_from_html(tid, page, authorid)
+        data = None
+        if self.account:
+            try:
+                data = self._page_app(tid, page, authorid)
+            except NgaError as e:
+                # 「访客不能直接访问」= 登录已失效，退回 read.php；其他错误直接报，不去拿可能错位的 read.php
+                if "访客" not in str(e):
+                    raise
+        if data is None:
+            url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11"
+            if authorid:
+                url += f"&authorid={authorid}"
+            try:
+                raw = self._fetch_json(url)
+                if str((raw.get("__T") or {}).get("tid") or tid) != tid:
+                    raise NgaError(WRONG_THREAD)
+                data = self._normalize(raw, tid)
+            except NgaError as e:
+                # 只看楼主时 NGA 的 JSON 输出会在中途截断（每页固定位置），HTML 版完整
+                if "无法解析" not in str(e):
+                    raise
+                data = self._page_from_html(tid, page, authorid)
         with self._cache_lock:
             self._cache[(tid, authorid, data["page"])] = (time.time(), data)
         self._flush_names()
@@ -253,6 +276,39 @@ class NgaClient:
             self._harvested.add(tid)
             threading.Thread(target=self._harvest_names, args=(tid, data["page"]), daemon=True).start()
         return data
+
+    def _page_app(self, tid, page, authorid):
+        """登录状态读帖走 NGA App 接口：2026-11-29 起 read.php 登录状态下会随机返回别的新帖，App 接口正常（不接受游客）。"""
+        form = {"tid": tid, "page": str(page)}
+        if authorid:
+            form["authorid"] = authorid
+        with self._net_slots:
+            try:
+                r = self.s.post(f"{HOST}/app_api.php?__lib=post&__act=list", data=form, timeout=15)
+                d = json.loads(r.content.decode("utf-8", "ignore"), strict=False)
+            except (requests.RequestException, ValueError) as e:
+                raise NgaError(f"NGA App 接口读取失败：{e}") from e
+        if d.get("code") != 0:
+            raise NgaError(f"NGA：{d.get('msg') or d.get('code')}")
+        rows = d.get("result") if isinstance(d.get("result"), list) else []
+        if any(str(x.get("tid")) != tid for x in rows):
+            raise NgaError(WRONG_THREAD)
+        users = {}
+        for x in rows:
+            a = x.get("author") or {}
+            if a.get("uid"):
+                # App 接口的威望已经除过 10，read.php 是原始值，_normalize 统一按 read.php 口径除 10
+                users[str(a["uid"])] = {**a, "rvrc": (_num(a.get("rvrc")) or 0) * 10}
+        return self._normalize({
+            "__T": {"subject": d.get("tsubject", ""), "author": d.get("tauthor", ""), "authorid": d.get("tauthorid", ""),
+                    "fid": d.get("fid")},
+            "__F": {"name": d.get("forum_name", "")},
+            "__R": [{"lou": x.get("lou"), "pid": x.get("pid"), "authorid": (x.get("author") or {}).get("uid", ""),
+                     "postdatetimestamp": x.get("postdatetimestamp"), "postdate": x.get("postdate", ""),
+                     "subject": x.get("subject", ""), "content": x.get("content", ""), "score": x.get("vote_good") or 0,
+                     "alterinfo": x.get("alterinfo", ""), "attachs": x.get("attches") or []} for x in rows],
+            "__U": users, "__PAGE": d.get("currentPage"), "__R__ROWS_PAGE": d.get("perPage"), "__ROWS": d.get("vrows"),
+        }, tid)
 
     def _harvest_names(self, tid, last_page):
         """后台扫最近几十页，从回复/引用里多收集些昵称。"""
@@ -576,6 +632,9 @@ class NgaClient:
         status, text = self._fetch(url)
         if status != 200:
             raise NgaError(f"HTTP {status}：{_title(text)}")
+        cur = re.search(r"__CURRENT_TID\s*=\s*['\"]?(\d+)", text)
+        if cur and cur.group(1) != tid:
+            raise NgaError(WRONG_THREAD)
 
         raw_users = {}
         m = re.search(r"commonui\.userInfo\.setAll\(\s*(\{.*?\})\s*\)\s*\n", text, re.S)

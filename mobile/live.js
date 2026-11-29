@@ -54,9 +54,8 @@ const isAtBottom = () => pageBottom() - window.scrollY < 80;
 const scrollToBottom = () => { window.scrollTo(0, pageBottom()); st.atBottom = true; };
 
 // ---------- 取数据（同源请求 NGA） ----------
-async function ngaFetch(path, opt) {
-  const init = Object.assign({ credentials: "include", cache: "no-store" }, opt || {});
-  let r = await fetch(path, init);
+async function ngaFetch(path) {
+  let r = await fetch(path, { credentials: "include", cache: "no-store" });
   if (r.status === 403) {
     // 游客校验：拦截页里给出 guestJs 令牌，写入 Cookie 后重试（与 NGA 网页的做法一致）
     const html = await r.text();
@@ -64,8 +63,8 @@ async function ngaFetch(path, opt) {
     if (!m) throw new Error("NGA 拒绝访问（403）");
     document.cookie = `guestJs=${m[1]}; path=/; max-age=3000`;
     await sleep(500);
-    const sep = path.includes("?") ? "&" : "?";
-    r = await fetch(`${path}${sep}rand=${Math.floor(Math.random() * 1000)}`, init);
+    r = await fetch(`${path}${path.includes("?") ? "&" : "?"}rand=${Math.floor(Math.random() * 1000)}`,
+      { credentials: "include", cache: "no-store" });
   }
   if (!r.ok) {
     // NGA 的业务错误也走非 200，正文里带原因（如「帖子审核未通过」「需要登录」）
@@ -85,23 +84,47 @@ function parseNgaJson(text) {
   try { return JSON.parse(body.replace(/[\u0000-\u001f]/g, " ")); } catch (e) { return null; }
 }
 
-function readQuery(tid, page, authorid, json) {
-  const b = new URLSearchParams();
-  b.set("tid", String(tid));
-  b.set("page", String(page));
-  b.set("v2", "1");
-  b.set("_", String(Date.now()));
-  if (authorid) b.set("authorid", String(authorid));
-  if (json) b.set("__output", "11");
-  return `/read.php?${b.toString()}`;
+// 2026-11-29 起，登录状态下 NGA 的 read.php（网页版和 JSON 都一样）会随机返回别的新帖，游客不受影响；
+// NGA App 用的 app_api.php 登录状态下正常（但不接受游客）。所以登录时走 App 接口，游客走 read.php，两边都核对帖号。
+const WRONG_THREAD = "NGA 返回了别的帖子（NGA 登录状态下的问题）。可以稍后再试，或在设置里退出登录，用游客身份看";
+async function fetchPageApp(tid, page, authorid) {
+  const body = new URLSearchParams({ tid: String(tid), page: String(page) });
+  if (authorid) body.set("authorid", String(authorid));
+  const r = await fetch("/app_api.php?__lib=post&__act=list", { method: "POST", credentials: "include", cache: "no-store", body });
+  const d = parseNgaJson(await r.text());
+  if (!d) throw new Error(`NGA App 接口返回内容无法解析（HTTP ${r.status}）`);
+  if (d.code !== 0) throw new Error(d.msg || `NGA App 接口错误 ${d.code}`);
+  const rows = Array.isArray(d.result) ? d.result : [];
+  if (rows.some((x) => String(x.tid) !== String(tid))) throw new Error(WRONG_THREAD);
+  const users = {};
+  for (const x of rows) if (x.author && x.author.uid) users[x.author.uid] = { uid: x.author.uid, username: x.author.username };
+  return normalize({
+    __T: { subject: d.tsubject, author: d.tauthor, authorid: d.tauthorid, fid: d.fid },
+    __R: rows.map((x) => ({ lou: x.lou, pid: x.pid, authorid: x.author ? x.author.uid : x.authorid, postdatetimestamp: x.postdatetimestamp,
+      postdate: x.postdate, subject: x.subject, content: x.content, score: x.vote_good || 0, alterinfo: x.alterinfo })),
+    __U: users, __PAGE: d.currentPage, __R__ROWS_PAGE: d.perPage, __ROWS: d.vrows,
+  });
 }
+
 async function fetchPage(tid, page, authorid) {
-  // 手机上的 WebView 读不了 POST /read.php，会整页变成「没有读到这篇帖」。帖号放在查询串里。
-  let r = await ngaFetch(readQuery(tid, page, authorid, true));
+  if (loggedUid()) {
+    try {
+      return await fetchPageApp(tid, page, authorid);
+    } catch (e) {
+      // 「访客不能直接访问」说明登录已失效，退回 read.php；其他错误直接报，不去拿可能错位的 read.php
+      if (!/访客/.test(e.message)) throw e;
+    }
+  }
+  return fetchPageWeb(tid, page, authorid);
+}
+
+async function fetchPageWeb(tid, page, authorid) {
+  const q = `tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`;
+  let r = await ngaFetch(`/read.php?${q}&__output=11`);
   let text = await r.text();
   let d = parseNgaJson(text);
   if (!d) {
-    r = await ngaFetch(readQuery(tid, page, authorid, true));
+    r = await ngaFetch(`/read.php?${q}&__output=11&rand=${Math.floor(Math.random() * 1000)}`);
     text = await r.text();
     d = parseNgaJson(text);
   }
@@ -118,7 +141,9 @@ async function fetchPage(tid, page, authorid) {
     const msg = Array.isArray(d.error) ? d.error[0] : (d.error[0] || JSON.stringify(d.error));
     throw new Error(String(msg).replace(/^\d+:/, ""));
   }
-  return normalize(d.data || d);
+  const data = d.data || d;
+  if (data.__T && data.__T.tid && String(data.__T.tid) !== String(tid)) throw new Error(WRONG_THREAD);
+  return normalize(data);
 }
 
 function learnName(uid, name) {
@@ -144,7 +169,6 @@ function normalize(d) {
     posts.push({
       pid: r.pid || 0, lou: Number(r.lou), authorid: String(r.authorid || ""), ts: r.postdatetimestamp || 0,
       time: r.postdate || "", subject: r.subject || "", content, score: r.score || 0, alterinfo: r.alterinfo || "",
-      threadTid: r.tid ? String(r.tid) : "",
     });
   }
   const users = {};
@@ -156,11 +180,7 @@ function normalize(d) {
   const per = d.__R__ROWS_PAGE || 20;
   const total = d.__ROWS || posts.length;
   saveNames();
-  // 官方说明：quote_from 不是 0 时，实际帖号是 quote_from，__T.tid 可能是引用壳或合集号
-  const quoted = topic.quote_from && String(topic.quote_from) !== "0" ? String(topic.quote_from) : "";
   return {
-    tid: topic.tid ? String(topic.tid) : "",
-    quoted,
     title: topic.subject || "", author: topic.author || "", authorid: String(topic.authorid || ""),
     fid: String(topic.fid || (d.__F && d.__F.fid) || ""),
     page: d.__PAGE || 1, pages: Math.max(1, Math.ceil(total / per)), rows: total, per, posts, users,
@@ -234,18 +254,7 @@ function topicHtml(t, updated) {
   </article>`;
 }
 
-// 手指还按在某一行上时不能重画列表：刷新会按最后回复重排，iOS 的 click 在松手后才命中，会打开挪到手指下面的另一条帖
-let rowPress = null;
-let rowLockUntil = 0;
-let lastArm = null;
-let listHeld = null;
-
 function renderList(updated) {
-  if (rowPress && rowPress.where === "list") {
-    listHeld = { updated: updated || null };
-    return;
-  }
-  listHeld = null;
   const list = [...lst.topics.values()].sort((a, b) => b.lastpost - a.lastpost);
   $("#listFeed").innerHTML = list.map((t) => topicHtml(t, updated && updated.has(t.tid))).join("")
     || `<div class="empty">${lst.loading ? "加载中…" : "没有帖子"}</div>`;
@@ -328,22 +337,22 @@ function showView(v) {
 }
 
 async function fetchPageHtml(tid, page, authorid) {
-  const r = await ngaFetch(readQuery(tid, page, authorid, false));
+  const r = await ngaFetch(`/read.php?tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`);
   const html = new TextDecoder("gbk").decode(await r.arrayBuffer());
+  const ct = html.match(/__CURRENT_TID\s*=\s*['"]?(\d+)/);
+  if (ct && ct[1] !== String(tid)) throw new Error(WRONG_THREAD);
   const tm = html.match(/<title>([^<]*)<\/title>/);
   const title = tm ? decodeEntities(tm[1]).replace(/\s*NGA玩家社区.*$/, "").trim() : "";
-  // setDefault(版面, 合集号, 帖子号, 楼主 uid, ...)。第二个数是合集，第三个数才是这篇帖
-  const sm = html.match(/commonui\.postArg\.setDefault\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-?\d+)/);
-  const realTid = sm ? sm[3] : "";
-  const dm = sm ? [sm[0], sm[1], sm[4]] : null;
-  const fm = html.match(/__CURRENT_FID\s*=\s*(-?\d+)/);
+  // setDefault(版面, 合集, 帖子号, 楼主 uid, ...)
+  const dm = html.match(/commonui\.postArg\.setDefault\(\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*(\d+)/);
+  const fm = html.match(/__CURRENT_FID\s*=\s*(\d+)/);
   const procRe = /commonui\.postArg\.proc\(\s*(\d+)\s*,(?:\s*\$\('[^']*'\)\s*,){7}\s*[^,]*,[^,]*,\s*(\d+)\s*,\s*(\d+)\s*,\s*[^,]*,\s*'(-?\d+)'\s*,\s*(\d+)\s*,\s*'([^']*)'\s*,\s*'(\d*)'\s*,\s*'([^']*)'/g;
   const rows = [];
   for (const m of html.matchAll(procRe)) {
     const [, lou, pid, , uid, ts, score, , alter] = m;
     const date = html.match(new RegExp(`id='postdate${lou}'[^>]*>([^<]+)<`));
     const content = html.match(new RegExp(`id='postcontent${lou}'[^>]*>([\\s\\S]*?)</(?:span|p)>`));
-    rows.push({ lou, pid, tid: realTid, authorid: uid, postdatetimestamp: Number(ts), postdate: date ? date[1].trim() : "",
+    rows.push({ lou, pid, authorid: uid, postdatetimestamp: Number(ts), postdate: date ? date[1].trim() : "",
       content: content ? content[1] : "", score: Number(score.split(",")[1] || 0), alterinfo: alter });
   }
   const um = html.match(/commonui\.userInfo\.setAll\(\s*(\{[\s\S]*?\})\s*\)\s*\n/);
@@ -352,11 +361,8 @@ async function fetchPageHtml(tid, page, authorid) {
   const pm = html.match(/__PAGE\s*=\s*\{0:'[^']*',1:(\d+),2:(\d+),3:(\d+)\}/);
   const [pages, cur, per] = pm ? pm.slice(1).map(Number) : [1, 1, 20];
   return normalize({
-    __T: {
-      tid: realTid, subject: title, authorid: dm ? dm[2] : "",
-      fid: dm ? dm[1] : fm ? fm[1] : "",
-      author: st.topic && st.topic.tid === String(tid) ? st.topic.author : "",
-    },
+    __T: st.topic && st.topic.tid === String(tid) ? { subject: st.topic.title || title, author: st.topic.author, authorid: st.topic.authorid }
+      : { subject: title, authorid: dm ? dm[2] : "", fid: dm ? dm[1] : fm ? fm[1] : "" },
     __R: rows, __U: users, __PAGE: cur, __R__ROWS_PAGE: per,
     __ROWS: cur >= pages ? (pages - 1) * per + rows.length : pages * per,
   });
@@ -411,43 +417,6 @@ function addPosts(d) {
   Object.assign(st.users, d.users);
   for (const p of d.posts) st.posts.set(p.lou, p);
 }
-function titlesMatch(expect, got) {
-  const a = String(expect || "").replace(/\s+/g, "");
-  const b = String(got || "").replace(/\s+/g, "");
-  if (a.length < 4 || b.length < 4) return false;
-  return a === b || a.startsWith(b) || b.startsWith(a);
-}
-// 帖号对上，或标题和列表里点的那一行对上，才算这篇。对不上就不用，避免串帖
-function pageMatches(d, tid) {
-  const want = String(tid);
-  if (!d) return false;
-  const ids = [...new Set((d.posts || []).map((p) => p.threadTid).filter(Boolean))];
-  if (d.tid === want || d.quoted === want || ids.includes(want)) return true;
-  return titlesMatch(knownTitle(want), d.title);
-}
-
-async function loadMatched(tid, page, authorid) {
-  let d = null;
-  let err = null;
-  try { d = await fetchPage(tid, page, authorid); } catch (e) { err = e; }
-  if (d && pageMatches(d, tid)) return d;
-  let html = null;
-  try { html = await fetchPageHtml(tid, page, authorid); } catch (e) { err = err || e; }
-  if (html && pageMatches(html, tid)) return html;
-  if (err && !d && !html) throw err;
-  const got = (html && html.title) || (d && d.title) || "";
-  throw new Error(got ? `没有读到这篇帖（接口给的是「${got.slice(0, 24)}」）` : "没有读到这篇帖");
-}
-
-// 不用 page=e。末页参数在合集里会串到别的帖；先取第 1 页算出页码，再取那一页
-async function loadThreadPage(tid, page, authorid) {
-  if (String(page) !== "e") return loadMatched(tid, page, authorid);
-  const first = await loadMatched(tid, 1, authorid);
-  if (first.pages > 1) {
-    try { return await loadMatched(tid, first.pages, authorid); } catch (e) { return first; }
-  }
-  return first;
-}
 
 async function start() {
   const gen = ++st.gen;
@@ -459,8 +428,7 @@ async function start() {
   st.loading = true;
   renderAll();
   try {
-    const want = String(st.tid);
-    const d = await loadThreadPage(want, "e", st.authorid);
+    const d = await fetchPage(st.tid, "e", st.authorid);
     if (gen !== st.gen) return;
     const same = st.topic && st.topic.tid === st.tid;
     st.topic = { tid: st.tid, title: d.title || (same ? st.topic.title : ""), author: d.author || (same ? st.topic.author : ""),
@@ -503,7 +471,7 @@ async function loadOlder(gen, silent) {
   try {
     const pages = [];
     for (let p = st.loPage - 1; p >= 1 && pages.length < BATCH_PAGES; p--) pages.push(p);
-    const ds = await Promise.all(pages.map((p) => loadThreadPage(st.tid, p, st.authorid)));
+    const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, st.authorid)));
     if (gen !== st.gen) return;
     const keep = document.documentElement.scrollHeight - window.scrollY;
     ds.forEach(addPosts);
@@ -529,11 +497,11 @@ async function refresh(manual) {
   }
   try {
     const before = new Set(st.posts.keys());
-    const last = await loadThreadPage(st.tid, "e", st.authorid);
+    const last = await fetchPage(st.tid, "e", st.authorid);
     st.topic.rows = last.rows;
     const pages = [];
     for (let p = st.hiPage; p < last.page; p++) pages.push(p);
-    const ds = await Promise.all(pages.map((p) => loadThreadPage(st.tid, p, st.authorid)));
+    const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, st.authorid)));
     ds.forEach(addPosts);
     addPosts(last);
     st.hiPage = st.lastPage = last.page;
@@ -607,7 +575,7 @@ async function jumpTo(t) {
   st.done = false;
   renderAll();
   try {
-    const d = await loadThreadPage(st.tid, page, null);
+    const d = await fetchPage(st.tid, page, null);
     if (gen !== st.gen) return;
     addPosts(d);
     st.loPage = st.hiPage = d.page;
@@ -636,7 +604,7 @@ async function loadNewer(gen) {
   try {
     const pages = [];
     for (let p = st.hiPage + 1; p <= st.lastPage && pages.length < BATCH_PAGES; p++) pages.push(p);
-    const ds = await Promise.all(pages.map((p) => loadThreadPage(st.tid, p, null)));
+    const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, null)));
     if (gen !== st.gen) return;
     ds.forEach(addPosts);
     if (pages.length) st.hiPage = Math.max(...pages);
@@ -826,9 +794,6 @@ function openThread(tid) {
     st.fid = DEFAULT_FID;
     resetHome();
   }
-  // 先清掉上一帖，避免松手后的幽灵点击落到旧楼层的链接上，又跳进另一条帖
-  st.posts = new Map();
-  $("#feed").innerHTML = `<div class="empty">加载中…</div>`;
   showView("thread");
   setMode("all");
   setTitle();
@@ -1096,7 +1061,7 @@ async function openPostAt(tid, pid) {
   try {
     let page = pid === "0" ? 1 : null;
     if (!page) { try { page = await pidPage(pid); } catch (e) { page = null; } }
-    const d = await loadThreadPage(tid, page || "e", null);
+    const d = await fetchPage(tid, page || "e", null);
     if (gen !== st.gen) return;
     st.topic = { tid, title: d.title, author: d.author, authorid: d.authorid, rows: d.rows };
     st.per = d.per;
@@ -1185,16 +1150,12 @@ function bindUserHome() {
     const img = e.target.closest(".pimg");
     if (img) { $("#lightbox img").src = img.src; return $("#lightbox").classList.remove("hidden"); }
     if (e.target.closest("a, summary")) return;
-    if (Date.now() < rowLockUntil) return;
     const row = e.target.closest("[data-tid]");
-    const armed = lastArm && lastArm.where === "user" && Date.now() - lastArm.at < 800 ? lastArm : null;
-    if (!row && !armed) return;
+    if (!row) return;
     uh.scrollY = window.scrollY;
-    const tid = armed ? armed.tid : row.dataset.tid;
-    const pid = armed ? armed.pid : row.dataset.pid;
-    if (pid) return openPostAt(tid, pid);
+    if (row.dataset.pid) return openPostAt(row.dataset.tid, row.dataset.pid);
     const back = homeBack();
-    openThread(tid);
+    openThread(row.dataset.tid);
     setBack(back);
   });
   new IntersectionObserver((ents) => {
@@ -1335,114 +1296,8 @@ function bindPull() {
 
 // ---------- 事件 ----------
 // 帖子里的链接如果直接跳走，Scriptable 的 WebView 会整页换成 NGA 官网，系统返回就进了上级版面（杂谈），默认帖不在那里
-function flushListRender() {
-  if (!listHeld) return;
-  const updated = listHeld.updated;
-  listHeld = null;
-  renderList(updated);
-}
-function rowEl(e) {
-  const n = e.target && (e.target.nodeType === 1 ? e.target : e.target.parentElement);
-  if (!n || !n.closest) return null;
-  if (n.closest("a, summary, .at[data-uid], .pimg, button")) return null;
-  return n.closest("#listFeed .topic[data-tid], #uhFeed .topic[data-tid]");
-}
-function openPressedRow(p) {
-  if (p.tid === openPressedRow.tid && Date.now() - openPressedRow.at < 800) return;
-  openPressedRow.tid = p.tid;
-  openPressedRow.at = Date.now();
-  lastArm = null;
-  rowLockUntil = Date.now() + 1000;
-  if (p.where === "user") {
-    uh.scrollY = window.scrollY;
-    if (p.pid) return openPostAt(p.tid, p.pid);
-    const back = homeBack();
-    openThread(p.tid);
-    setBack(back);
-    return;
-  }
-  lst.scrollY = window.scrollY;
-  lst.picked = true;
-  openThread(p.tid);
-}
-// 按下时记下这一行的帖号。列表刷新重排发生在按下和 click 之间时，仍打开按下的那一条
-function armFrom(row, x, y) {
-  const press = {
-    tid: row.getAttribute("data-tid"),
-    pid: row.getAttribute("data-pid") || "",
-    where: row.closest("#uhFeed") ? "user" : "list",
-    x, y, moved: false, at: Date.now(),
-  };
-  rowPress = press;
-  lastArm = press;
-  return press;
-}
-function finishPress(p, cancel, x, y) {
-  rowPress = null;
-  if (!p) return;
-  const moved = cancel || p.moved || Math.hypot(x - p.x, y - p.y) > 14;
-  if (moved) {
-    lastArm = null;
-    rowLockUntil = Date.now() + 400;
-    flushListRender();
-    return;
-  }
-  openPressedRow(p);
-  flushListRender();
-}
-function bindRowPress() {
-  // iOS 的 click 会在松手后重新命中。按下时记下帖号，松手打开这一条，随后的 click 全部丢掉
-  let touchArm = null;
-  document.addEventListener("touchstart", (e) => {
-    if (e.touches.length !== 1) { touchArm = null; return; }
-    const row = rowEl(e);
-    if (!row) { touchArm = null; return; }
-    touchArm = armFrom(row, e.touches[0].clientX, e.touches[0].clientY);
-  }, true);
-  document.addEventListener("touchmove", (e) => {
-    if (!touchArm || touchArm.moved || !e.touches[0]) return;
-    if (Math.hypot(e.touches[0].clientX - touchArm.x, e.touches[0].clientY - touchArm.y) > 14) touchArm.moved = true;
-  }, true);
-  document.addEventListener("touchend", (e) => {
-    const p = touchArm;
-    touchArm = null;
-    const t = e.changedTouches && e.changedTouches[0];
-    finishPress(p, false, t ? t.clientX : (p ? p.x : 0), t ? t.clientY : (p ? p.y : 0));
-  }, true);
-  document.addEventListener("touchcancel", () => {
-    const p = touchArm;
-    touchArm = null;
-    finishPress(p, true, p ? p.x : 0, p ? p.y : 0);
-  }, true);
-  document.addEventListener("pointerdown", (e) => {
-    if (e.pointerType === "touch" || (e.button != null && e.button !== 0)) return;
-    const row = rowEl(e);
-    if (!row) { rowPress = null; return; }
-    armFrom(row, e.clientX, e.clientY);
-  }, true);
-  document.addEventListener("pointermove", (e) => {
-    if (e.pointerType === "touch" || !rowPress || rowPress.moved) return;
-    if (Math.hypot(e.clientX - rowPress.x, e.clientY - rowPress.y) > 14) rowPress.moved = true;
-  }, true);
-  document.addEventListener("pointerup", (e) => {
-    if (e.pointerType === "touch") return;
-    const p = rowPress;
-    finishPress(p, false, e.clientX, e.clientY);
-  }, true);
-  document.addEventListener("pointercancel", (e) => {
-    if (e.pointerType === "touch") return;
-    const p = rowPress;
-    finishPress(p, true, p ? p.x : 0, p ? p.y : 0);
-  }, true);
-}
-
 function bindNgaLinks() {
   document.addEventListener("click", (e) => {
-    // 松手后迟到的 click 会落在刚打开的帖子里，点到引用就跳进别的帖
-    if (Date.now() < rowLockUntil) {
-      const hit = e.target.closest && e.target.closest("#feed, #listFeed, #uhFeed, a[href], [data-jtid]");
-      if (hit) { e.preventDefault(); e.stopPropagation(); return; }
-    }
     const a = e.target.closest && e.target.closest("a[href]");
     if (!a) return;
     let u;
@@ -1484,7 +1339,6 @@ function bindNgaLinks() {
 
 function bind() {
   bindNgaLinks();
-  bindRowPress();
   $$(".menuBtn").forEach((b) => b.onclick = () => { checkAccount(); $("#menuPanel").classList.remove("hidden"); });
   $("#backBtn").onclick = () => backFromThread();
   $("#listBack").onclick = () => backFromList();
@@ -1506,14 +1360,11 @@ function bind() {
     openThread(HOME_TID);
   };
   $("#listFeed").addEventListener("click", (e) => {
-    if (Date.now() < rowLockUntil) return;
-    const t = e.target.closest && e.target.closest(".topic[data-tid]");
-    const armed = lastArm && lastArm.where === "list" && Date.now() - lastArm.at < 800 ? lastArm : null;
-    const tid = armed ? armed.tid : t && t.getAttribute("data-tid");
-    if (!tid) return;
+    const t = e.target.closest(".topic[data-tid]");
+    if (!t) return;
     lst.scrollY = window.scrollY;
     lst.picked = true;
-    openThread(tid);
+    openThread(t.dataset.tid);
   });
   new IntersectionObserver((ents) => {
     if (st.view === "list" && ents.some((e) => e.isIntersecting)) loadListPage();
@@ -1599,7 +1450,6 @@ function bind() {
   $("#newTip").onclick = () => { $("#newTip").classList.add("hidden"); scrollToBottom(); };
 
   $("#feed").addEventListener("click", (e) => {
-    if (Date.now() < rowLockUntil) return;
     // 任何位置的用户名轻点是「只看此人」，长按是菜单；引用框/回复条其余区域点了跳到原楼
     const un = e.target.closest(".uname[data-uid], .at[data-uid]");
     if (un) {
