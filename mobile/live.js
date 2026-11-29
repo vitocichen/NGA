@@ -145,6 +145,7 @@ function normalize(d) {
   const total = d.__ROWS || posts.length;
   saveNames();
   return {
+    tid: String(topic.tid || ""),
     title: topic.subject || "", author: topic.author || "", authorid: String(topic.authorid || ""),
     fid: String(topic.fid || (d.__F && d.__F.fid) || ""),
     page: d.__PAGE || 1, pages: Math.max(1, Math.ceil(total / per)), rows: total, per, posts, users,
@@ -218,7 +219,18 @@ function topicHtml(t, updated) {
   </article>`;
 }
 
+// 手指还按在某一行上时不能重画列表：刷新会按最后回复重排，iOS 的 click 在松手后才命中，会打开挪到手指下面的另一条帖
+let rowPress = null;
+let rowLockUntil = 0;
+let lastArm = null;
+let listHeld = null;
+
 function renderList(updated) {
+  if (rowPress && rowPress.where === "list") {
+    listHeld = { updated: updated || null };
+    return;
+  }
+  listHeld = null;
   const list = [...lst.topics.values()].sort((a, b) => b.lastpost - a.lastpost);
   $("#listFeed").innerHTML = list.map((t) => topicHtml(t, updated && updated.has(t.tid))).join("")
     || `<div class="empty">${lst.loading ? "加载中…" : "没有帖子"}</div>`;
@@ -392,6 +404,7 @@ async function start() {
   try {
     const d = await fetchPage(st.tid, "e", st.authorid);
     if (gen !== st.gen) return;
+    if (d.tid && d.tid !== String(st.tid)) throw new Error("NGA 返回了别的帖子");
     const same = st.topic && st.topic.tid === st.tid;
     st.topic = { tid: st.tid, title: d.title || (same ? st.topic.title : ""), author: d.author || (same ? st.topic.author : ""),
       authorid: d.authorid || (same ? st.topic.authorid : ""), rows: d.rows };
@@ -756,6 +769,9 @@ function openThread(tid) {
     st.fid = DEFAULT_FID;
     resetHome();
   }
+  // 先清掉上一帖，避免松手后的幽灵点击落到旧楼层的链接上，又跳进另一条帖
+  st.posts = new Map();
+  $("#feed").innerHTML = `<div class="empty">加载中…</div>`;
   showView("thread");
   setMode("all");
   setTitle();
@@ -1025,6 +1041,7 @@ async function openPostAt(tid, pid) {
     if (!page) { try { page = await pidPage(pid); } catch (e) { page = null; } }
     const d = await fetchPage(tid, page || "e", null);
     if (gen !== st.gen) return;
+    if (d.tid && d.tid !== String(tid)) throw new Error("NGA 返回了别的帖子");
     st.topic = { tid, title: d.title, author: d.author, authorid: d.authorid, rows: d.rows };
     st.per = d.per;
     st.fid = THREAD_BOARDS[String(tid)] || d.fid || st.fid;
@@ -1112,12 +1129,16 @@ function bindUserHome() {
     const img = e.target.closest(".pimg");
     if (img) { $("#lightbox img").src = img.src; return $("#lightbox").classList.remove("hidden"); }
     if (e.target.closest("a, summary")) return;
+    if (Date.now() < rowLockUntil) return;
     const row = e.target.closest("[data-tid]");
-    if (!row) return;
+    const armed = lastArm && lastArm.where === "user" && Date.now() - lastArm.at < 800 ? lastArm : null;
+    if (!row && !armed) return;
     uh.scrollY = window.scrollY;
-    if (row.dataset.pid) return openPostAt(row.dataset.tid, row.dataset.pid);
+    const tid = armed ? armed.tid : row.dataset.tid;
+    const pid = armed ? armed.pid : row.dataset.pid;
+    if (pid) return openPostAt(tid, pid);
     const back = homeBack();
-    openThread(row.dataset.tid);
+    openThread(tid);
     setBack(back);
   });
   new IntersectionObserver((ents) => {
@@ -1258,8 +1279,74 @@ function bindPull() {
 
 // ---------- 事件 ----------
 // 帖子里的链接如果直接跳走，Scriptable 的 WebView 会整页换成 NGA 官网，系统返回就进了上级版面（杂谈），默认帖不在那里
+function flushListRender() {
+  if (!listHeld) return;
+  const updated = listHeld.updated;
+  listHeld = null;
+  renderList(updated);
+}
+function rowEl(e) {
+  const n = e.target && (e.target.nodeType === 1 ? e.target : e.target.parentElement);
+  if (!n || !n.closest) return null;
+  if (n.closest("a, summary, .at[data-uid], .pimg, button")) return null;
+  return n.closest("#listFeed .topic[data-tid], #uhFeed .topic[data-tid]");
+}
+function openPressedRow(p) {
+  lastArm = null;
+  rowLockUntil = Date.now() + 700;
+  if (p.where === "user") {
+    uh.scrollY = window.scrollY;
+    if (p.pid) return openPostAt(p.tid, p.pid);
+    const back = homeBack();
+    openThread(p.tid);
+    setBack(back);
+    return;
+  }
+  lst.scrollY = window.scrollY;
+  lst.picked = true;
+  openThread(p.tid);
+}
+// 按下时记下这一行的帖号。列表刷新重排发生在按下和 click 之间时，仍打开按下的那一条
+function bindRowPress() {
+  document.addEventListener("pointerdown", (e) => {
+    if (e.button != null && e.button !== 0) return;
+    const row = rowEl(e);
+    if (!row) { rowPress = null; return; }
+    rowPress = {
+      tid: row.getAttribute("data-tid"),
+      pid: row.getAttribute("data-pid") || "",
+      where: row.closest("#uhFeed") ? "user" : "list",
+      x: e.clientX, y: e.clientY, moved: false, at: Date.now(),
+    };
+    lastArm = rowPress;
+  }, true);
+  document.addEventListener("pointermove", (e) => {
+    if (!rowPress || rowPress.moved) return;
+    if (Math.hypot(e.clientX - rowPress.x, e.clientY - rowPress.y) > 14) rowPress.moved = true;
+  }, true);
+  const end = (e) => {
+    const p = rowPress;
+    rowPress = null;
+    if (!p) return;
+    if (e.type === "pointercancel" || p.moved || Math.hypot(e.clientX - p.x, e.clientY - p.y) > 14) {
+      lastArm = null;
+      rowLockUntil = Date.now() + 400;
+      flushListRender();
+      return;
+    }
+    openPressedRow(p);
+    flushListRender();
+  };
+  document.addEventListener("pointerup", end, true);
+  document.addEventListener("pointercancel", () => end({ type: "pointercancel", clientX: 0, clientY: 0 }), true);
+}
+
 function bindNgaLinks() {
   document.addEventListener("click", (e) => {
+    if (Date.now() < rowLockUntil && st.view === "thread") {
+      const hit = e.target.closest && e.target.closest("a[href], [data-jtid]");
+      if (hit) { e.preventDefault(); e.stopPropagation(); return; }
+    }
     const a = e.target.closest && e.target.closest("a[href]");
     if (!a) return;
     let u;
@@ -1301,6 +1388,7 @@ function bindNgaLinks() {
 
 function bind() {
   bindNgaLinks();
+  bindRowPress();
   $$(".menuBtn").forEach((b) => b.onclick = () => { checkAccount(); $("#menuPanel").classList.remove("hidden"); });
   $("#backBtn").onclick = () => backFromThread();
   $("#listBack").onclick = () => backFromList();
@@ -1322,11 +1410,14 @@ function bind() {
     openThread(HOME_TID);
   };
   $("#listFeed").addEventListener("click", (e) => {
-    const t = e.target.closest(".topic[data-tid]");
-    if (!t) return;
+    if (Date.now() < rowLockUntil) return;
+    const t = e.target.closest && e.target.closest(".topic[data-tid]");
+    const armed = lastArm && lastArm.where === "list" && Date.now() - lastArm.at < 800 ? lastArm : null;
+    const tid = armed ? armed.tid : t && t.getAttribute("data-tid");
+    if (!tid) return;
     lst.scrollY = window.scrollY;
     lst.picked = true;
-    openThread(t.dataset.tid);
+    openThread(tid);
   });
   new IntersectionObserver((ents) => {
     if (st.view === "list" && ents.some((e) => e.isIntersecting)) loadListPage();
@@ -1412,6 +1503,7 @@ function bind() {
   $("#newTip").onclick = () => { $("#newTip").classList.add("hidden"); scrollToBottom(); };
 
   $("#feed").addEventListener("click", (e) => {
+    if (Date.now() < rowLockUntil) return;
     // 任何位置的用户名轻点是「只看此人」，长按是菜单；引用框/回复条其余区域点了跳到原楼
     const un = e.target.closest(".uname[data-uid], .at[data-uid]");
     if (un) {
