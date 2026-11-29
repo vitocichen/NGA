@@ -50,7 +50,8 @@ const shortTime = (ts) => {
   return d.toDateString() === new Date().toDateString() ? hm : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
 };
 const pageBottom = () => document.documentElement.scrollHeight - window.innerHeight;
-const isAtBottom = () => pageBottom() - window.scrollY < 80;
+// 只有真的停在最底下才跟随新楼层贴底，快看到底时不被拉下去
+const isAtBottom = () => pageBottom() - window.scrollY < 40;
 const scrollToBottom = () => { window.scrollTo(0, pageBottom()); st.atBottom = true; };
 
 // ---------- 取数据（同源请求 NGA） ----------
@@ -406,6 +407,50 @@ function renderAll(newLous) {
   updateEdges();
 }
 
+// 刷新、往前翻、往后翻都只把新楼层插到顶部或底部，不重画整页：
+// 重画会让所有图片重新加载、高度先塌再撑开，正在看的位置就被推来推去
+function syncFeed(newLous) {
+  const feed = $("#feed");
+  const shown = new Set([...feed.querySelectorAll(".post")].map((x) => +x.dataset.lou));
+  if (!shown.size) return renderAll(newLous);
+  const max = Math.max(...shown), min = Math.min(...shown);
+  const add = sortedPosts().filter((p) => !shown.has(p.lou));
+  const above = add.filter((p) => p.lou < min), below = add.filter((p) => p.lou > max);
+  // 中间插楼（极少见）只能整页重画
+  if (above.length + below.length !== add.length) return renderAll(newLous);
+  const html = (list) => list.map((p) => postHtml(p, newLous && newLous.has(p.lou))).join("");
+  saveAnchor();
+  if (above.length) feed.insertAdjacentHTML("afterbegin", html(above));
+  if (below.length) feed.insertAdjacentHTML("beforeend", html(below));
+  keepReading();
+  updateEdges();
+}
+
+// 阅读位置锚点：屏幕顶部那一楼和它离屏幕顶的距离。上方插了楼、图片加载撑高时按它把位置拉回来；
+// 变化发生在锚点下方时它的位置不变，也就不会滚动。iOS Safari 不支持 CSS overflow-anchor，只能自己做。
+const reading = { pid: null, off: 0 };
+function saveAnchor() {
+  if (st.view !== "thread") return;
+  const top = $("#top").offsetHeight;
+  // 楼与楼之间有间隙，点不中就往下多试几处
+  for (const dy of [6, 24, 48, 96]) {
+    const el = document.elementFromPoint(window.innerWidth / 2, top + dy);
+    const post = el && el.closest("#feed .post");
+    if (post) { reading.pid = post.dataset.pid; reading.off = post.getBoundingClientRect().top; return; }
+  }
+}
+function keepReading() {
+  if (st.view !== "thread") return;
+  const a = st.anchor;
+  const flash = a && Date.now() < a.until && postByPid(a.pid);
+  if (flash) return scrollToEl(flash);
+  if (st.atBottom && !st.jump) return scrollToBottom();
+  const el = reading.pid && postByPid(reading.pid);
+  if (!el) return;
+  const d = el.getBoundingClientRect().top - reading.off;
+  if (Math.abs(d) >= 1) window.scrollBy(0, d);
+}
+
 function updateEdges() {
   $("#topMore").textContent = st.done ? "没有更早的了" : st.loading ? "加载中…" : "继续上滑加载更早的";
   if (st.pulling) return;
@@ -474,15 +519,11 @@ async function loadOlder(gen, silent) {
     for (let p = st.loPage - 1; p >= 1 && pages.length < BATCH_PAGES; p--) pages.push(p);
     const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, st.authorid)));
     if (gen !== st.gen) return;
-    const keep = document.documentElement.scrollHeight - window.scrollY;
     ds.forEach(addPosts);
     st.loPage = Math.min(...pages);
     st.done = st.loPage <= 1;
     st.loading = false;
-    if (!silent) {
-      renderAll();
-      window.scrollTo(0, document.documentElement.scrollHeight - keep);
-    }
+    if (!silent) syncFeed();
   } catch (e) {
     st.loading = false;
     if (!silent) $("#topMore").textContent = `加载失败：${e.message}`;
@@ -509,8 +550,8 @@ async function refresh(manual) {
     st.refreshedAt = Date.now();
     const fresh = new Set([...st.posts.keys()].filter((k) => !before.has(k)));
     const stick = isAtBottom();
-    // 新楼层只会加在下方，停在中间时当前位置不受影响
-    renderAll(fresh);
+    // 新楼层只追加在下方；停在中间看时位置不动，只提示有新楼
+    syncFeed(fresh);
     if (stick) scrollToBottom();
     else if (fresh.size) showTip(`↓ 新增 ${fresh.size} 楼`);
     return fresh.size;
@@ -612,7 +653,7 @@ async function loadNewer(gen) {
     st.lastPage = Math.max(st.lastPage, ...ds.map((d) => d.pages));
     if (st.hiPage >= st.lastPage) st.jump = false;
     st.loading = false;
-    renderAll();
+    syncFeed();
   } catch (e) {
     st.loading = false;
     $("#more").textContent = `加载失败：${e.message}`;
@@ -1454,17 +1495,21 @@ function bind() {
   }, { rootMargin: `0px 0px ${PREFETCH_PX}px 0px` }).observe($("#more"));
   bindPull();
 
+  let scrollPending = false;
   window.addEventListener("scroll", () => {
     st.atBottom = isAtBottom();
     if (st.atBottom) $("#newTip").classList.add("hidden");
+    if (!scrollPending) { scrollPending = true; requestAnimationFrame(() => { scrollPending = false; saveAnchor(); }); }
   }, { passive: true });
-  document.addEventListener("load", (e) => {
-    if (!(e.target instanceof HTMLImageElement)) return;
-    const a = st.anchor;
-    const ael = a && Date.now() < a.until && postByPid(a.pid);
-    if (ael) return scrollToEl(ael);
-    if (st.view === "thread" && st.atBottom) scrollToBottom();
-  }, true);
+  // 楼层区高度一变（图片、表情加载撑高，插入楼层）就按阅读锚点校正位置；停在底部时继续贴底
+  // 隐藏→显示（从列表回到帖子）那一下高度从 0 变成 N，不算内容变化
+  let feedH = 0;
+  new ResizeObserver((ents) => {
+    const h = ents[ents.length - 1].contentRect.height;
+    const was = feedH;
+    feedH = h;
+    if (was && h) keepReading();
+  }).observe($("#feed"));
   window.addEventListener("touchstart", () => { st.anchor = null; }, { passive: true });
   $("#jumpBack").onclick = goBack;
   $("#jumpBtn").onclick = () => {
