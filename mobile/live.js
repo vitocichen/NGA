@@ -85,7 +85,7 @@ function parseNgaJson(text) {
   try { return JSON.parse(body.replace(/[\u0000-\u001f]/g, " ")); } catch (e) { return null; }
 }
 
-function readForm(tid, page, authorid, json) {
+function readQuery(tid, page, authorid, json) {
   const b = new URLSearchParams();
   b.set("tid", String(tid));
   b.set("page", String(page));
@@ -93,22 +93,15 @@ function readForm(tid, page, authorid, json) {
   b.set("_", String(Date.now()));
   if (authorid) b.set("authorid", String(authorid));
   if (json) b.set("__output", "11");
-  return b.toString();
-}
-function postRead(tid, page, authorid, json) {
-  return {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: readForm(tid, page, authorid, json),
-  };
+  return `/read.php?${b.toString()}`;
 }
 async function fetchPage(tid, page, authorid) {
-  // 用 POST。手机上的 CDN 会把不同 tid 的 GET /read.php 回成同一篇
-  let r = await ngaFetch("/read.php", postRead(tid, page, authorid, true));
+  // 手机上的 WebView 读不了 POST /read.php，会整页变成「没有读到这篇帖」。帖号放在查询串里。
+  let r = await ngaFetch(readQuery(tid, page, authorid, true));
   let text = await r.text();
   let d = parseNgaJson(text);
   if (!d) {
-    r = await ngaFetch("/read.php", postRead(tid, page, authorid, true));
+    r = await ngaFetch(readQuery(tid, page, authorid, true));
     text = await r.text();
     d = parseNgaJson(text);
   }
@@ -335,7 +328,7 @@ function showView(v) {
 }
 
 async function fetchPageHtml(tid, page, authorid) {
-  const r = await ngaFetch("/read.php", postRead(tid, page, authorid, false));
+  const r = await ngaFetch(readQuery(tid, page, authorid, false));
   const html = new TextDecoder("gbk").decode(await r.arrayBuffer());
   const tm = html.match(/<title>([^<]*)<\/title>/);
   const title = tm ? decodeEntities(tm[1]).replace(/\s*NGA玩家社区.*$/, "").trim() : "";
@@ -418,25 +411,32 @@ function addPosts(d) {
   Object.assign(st.users, d.users);
   for (const p of d.posts) st.posts.set(p.lou, p);
 }
-// 返回的帖号必须就是请求的那一篇。标题只在响应里没有帖号时才用来判断
+function titlesMatch(expect, got) {
+  const a = String(expect || "").replace(/\s+/g, "");
+  const b = String(got || "").replace(/\s+/g, "");
+  if (a.length < 4 || b.length < 4) return false;
+  return a === b || a.startsWith(b) || b.startsWith(a);
+}
+// 帖号对上，或标题和列表里点的那一行对上，才算这篇。对不上就不用，避免串帖
 function pageMatches(d, tid) {
   const want = String(tid);
   if (!d) return false;
   const ids = [...new Set((d.posts || []).map((p) => p.threadTid).filter(Boolean))];
   if (d.tid === want || d.quoted === want || ids.includes(want)) return true;
-  if (d.tid || d.quoted || ids.length) return false;
-  const expect = knownTitle(want).replace(/\s+/g, "");
-  const got = String(d.title || "").replace(/\s+/g, "");
-  return Boolean(expect && got && (expect === got || expect.slice(0, 12) === got.slice(0, 12)));
+  return titlesMatch(knownTitle(want), d.title);
 }
 
 async function loadMatched(tid, page, authorid) {
   let d = null;
-  try { d = await fetchPage(tid, page, authorid); } catch (e) { d = null; }
+  let err = null;
+  try { d = await fetchPage(tid, page, authorid); } catch (e) { err = e; }
   if (d && pageMatches(d, tid)) return d;
-  const html = await fetchPageHtml(tid, page, authorid);
+  let html = null;
+  try { html = await fetchPageHtml(tid, page, authorid); } catch (e) { err = err || e; }
   if (html && pageMatches(html, tid)) return html;
-  throw new Error("没有读到这篇帖");
+  if (err && !d && !html) throw err;
+  const got = (html && html.title) || (d && d.title) || "";
+  throw new Error(got ? `没有读到这篇帖（接口给的是「${got.slice(0, 24)}」）` : "没有读到这篇帖");
 }
 
 // 不用 page=e。末页参数在合集里会串到别的帖；先取第 1 页算出页码，再取那一页
