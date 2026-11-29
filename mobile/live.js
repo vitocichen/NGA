@@ -192,7 +192,8 @@ function normalize(d) {
 const STOCK = { fid: DEFAULT_FID, stid: "47206901", name: "[股市]技术分析" };
 const lst = { board: { ...STOCK }, fid: STOCK.fid, stid: STOCK.stid, forum: STOCK.name, topics: new Map(), page: 0,
   pages: 1, loading: false, scrollY: 0, refreshedAt: 0, loaded: false, picked: false };
-const brd = { cats: [], recent: [], scrollY: 0, loaded: false, loading: false, error: "", query: "" };
+const brd = { cats: [], recent: [], scrollY: 0, loaded: false, loading: false, error: "", query: "",
+  sel: localStorage.getItem("live_board_sel") || "recent" };
 
 function asBoard(x) {
   if (x && typeof x === "object") {
@@ -710,27 +711,62 @@ function matchBoard(f, q) {
   if (!q) return true;
   return (f.name || "").toLowerCase().includes(q) || (f.info || "").toLowerCase().includes(q);
 }
-function renderBoards() {
+// 左侧分类导航：「最近访问」+ 每个分区下的小组（分区只有一个小组时直接显示一个按钮）；右侧只列选中小组的版面。
+// 搜索时右侧改为全部分区里的匹配结果。
+function boardNav() {
+  let html = `<button class="bnav-item${brd.sel === "recent" ? " on" : ""}" data-sel="recent" type="button">最近访问</button>`;
+  brd.cats.forEach((c, ci) => {
+    if (c.groups.length > 1) html += `<div class="bnav-cat">${esc(c.name)}</div>`;
+    c.groups.forEach((g, gi) => {
+      const key = `${ci}-${gi}`;
+      const label = c.groups.length > 1 ? g.name || c.name : c.name || g.name;
+      html += `<button class="bnav-item${brd.sel === key ? " on" : ""}${c.groups.length > 1 ? " sub" : ""}" data-sel="${key}" type="button">${esc(label)}</button>`;
+    });
+  });
+  return `<nav class="bnav">${html}</nav>`;
+}
+function boardList() {
   const q = brd.query.toLowerCase();
-  const recent = (brd.recent.length ? brd.recent : loadRecent()).filter((f) => matchBoard(f, q));
-  let html = "";
-  if (recent.length) {
-    html += `<h4 class="bsec">最近访问</h4><div class="recent-row">${recent.map((f) => boardButton(f, "recent-item")).join("")}</div>`;
-  }
-  let any = false;
-  for (const c of brd.cats) {
-    for (const g of c.groups) {
-      const forums = g.forums.filter((f) => matchBoard(f, q));
-      if (!forums.length) continue;
-      any = true;
-      html += `<h4 class="bsec">${esc(g.name || c.name)}</h4>${forums.map((f) => boardButton(f, "brow")).join("")}`;
+  const recent = brd.recent.length ? brd.recent : loadRecent();
+  if (brd.loading && !brd.cats.length) return `<div class="empty">正在读取版面…</div>`;
+  if (brd.error && !brd.cats.length) return `<div class="empty">${esc(brd.error)}<br><button data-retry="1" type="button">重试</button></div>`;
+  if (q) {
+    let html = "";
+    const r = recent.filter((f) => matchBoard(f, q));
+    if (r.length) html += `<h4 class="bsec">最近访问</h4>${r.map((f) => boardButton(f, "brow")).join("")}`;
+    for (const c of brd.cats) {
+      for (const g of c.groups) {
+        const forums = g.forums.filter((f) => matchBoard(f, q));
+        if (forums.length) html += `<h4 class="bsec">${esc(g.name || c.name)}</h4>${forums.map((f) => boardButton(f, "brow")).join("")}`;
+      }
     }
+    return html || `<div class="empty">没有叫「${esc(brd.query)}」的版面</div>`;
   }
-  if (brd.loading && !brd.cats.length) html += `<div class="empty">正在读取版面…</div>`;
-  else if (brd.error && !brd.cats.length) html += `<div class="empty">${esc(brd.error)}<br><button data-retry="1" type="button">重试</button></div>`;
-  else if (q && !any && !recent.length) html += `<div class="empty">没有叫「${esc(brd.query)}」的版面</div>`;
-  else if (!brd.loading && !any && !recent.length) html += `<div class="empty">没有版面</div>`;
-  $("#boardFeed").innerHTML = html;
+  if (brd.sel === "recent") return `<h4 class="bsec">最近访问</h4>${recent.map((f) => boardButton(f, "brow")).join("") || '<div class="empty">还没有访问过版面</div>'}`;
+  const [ci, gi] = brd.sel.split("-").map(Number);
+  const c = brd.cats[ci], g = c && c.groups[gi];
+  if (!g) return `<div class="empty">没有版面</div>`;
+  return `<h4 class="bsec">${esc(c.groups.length > 1 ? `${c.name} · ${g.name}` : c.name || g.name)}（${g.forums.length}）</h4>${g.forums.map((f) => boardButton(f, "brow")).join("")}`;
+}
+function renderBoards() {
+  // 上次选的分类不存在了（版面目录变了）就回到「最近访问」
+  if (brd.sel !== "recent") {
+    const [ci, gi] = brd.sel.split("-").map(Number);
+    if (brd.cats.length && !(brd.cats[ci] && brd.cats[ci].groups[gi])) brd.sel = "recent";
+  }
+  const oldNav = $("#boardFeed .bnav");
+  if (oldNav) brd.navTop = oldNav.scrollTop;
+  $("#boardFeed").innerHTML = `<div class="bwrap${brd.query ? " searching" : ""}">${boardNav()}<div class="blist">${boardList()}</div></div>`;
+  document.documentElement.style.setProperty("--btop", `${$("#boardTop").offsetHeight}px`);
+  $("#boardFeed .bnav").scrollTop = brd.navTop || 0;
+}
+function selectBoardGroup(sel) {
+  brd.sel = sel;
+  try { localStorage.setItem("live_board_sel", sel); } catch (e) { /* 忽略 */ }
+  brd.query = "";
+  $("#boardSearch").value = "";
+  renderBoards();
+  window.scrollTo(0, 0);
 }
 function pinStock(cats) {
   const stock = { ...STOCK, info: "" };
@@ -1348,6 +1384,8 @@ function bind() {
   });
   $("#boardFeed").addEventListener("click", (e) => {
     if (e.target.closest("[data-retry]")) return loadBoards();
+    const nav = e.target.closest("[data-sel]");
+    if (nav) return selectBoardGroup(nav.dataset.sel);
     const b = e.target.closest("[data-fid]");
     if (!b) return;
     openBoard({ fid: b.dataset.fid, stid: b.dataset.stid || "", name: b.dataset.name || "" });
