@@ -54,8 +54,9 @@ const isAtBottom = () => pageBottom() - window.scrollY < 80;
 const scrollToBottom = () => { window.scrollTo(0, pageBottom()); st.atBottom = true; };
 
 // ---------- 取数据（同源请求 NGA） ----------
-async function ngaFetch(path) {
-  let r = await fetch(path, { credentials: "include", cache: "no-store" });
+async function ngaFetch(path, opt) {
+  const init = Object.assign({ credentials: "include", cache: "no-store" }, opt || {});
+  let r = await fetch(path, init);
   if (r.status === 403) {
     // 游客校验：拦截页里给出 guestJs 令牌，写入 Cookie 后重试（与 NGA 网页的做法一致）
     const html = await r.text();
@@ -63,8 +64,8 @@ async function ngaFetch(path) {
     if (!m) throw new Error("NGA 拒绝访问（403）");
     document.cookie = `guestJs=${m[1]}; path=/; max-age=3000`;
     await sleep(500);
-    r = await fetch(`${path}${path.includes("?") ? "&" : "?"}rand=${Math.floor(Math.random() * 1000)}`,
-      { credentials: "include", cache: "no-store" });
+    const sep = path.includes("?") ? "&" : "?";
+    r = await fetch(`${path}${sep}rand=${Math.floor(Math.random() * 1000)}`, init);
   }
   if (!r.ok) {
     // NGA 的业务错误也走非 200，正文里带原因（如「帖子审核未通过」「需要登录」）
@@ -84,14 +85,30 @@ function parseNgaJson(text) {
   try { return JSON.parse(body.replace(/[\u0000-\u001f]/g, " ")); } catch (e) { return null; }
 }
 
+function readForm(tid, page, authorid, json) {
+  const b = new URLSearchParams();
+  b.set("tid", String(tid));
+  b.set("page", String(page));
+  b.set("v2", "1");
+  b.set("_", String(Date.now()));
+  if (authorid) b.set("authorid", String(authorid));
+  if (json) b.set("__output", "11");
+  return b.toString();
+}
+function postRead(tid, page, authorid, json) {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: readForm(tid, page, authorid, json),
+  };
+}
 async function fetchPage(tid, page, authorid) {
-  // _ 用来避开 CDN 把不同帖子的 read.php 回包串在一起
-  const q = `tid=${encodeURIComponent(tid)}&page=${encodeURIComponent(page)}${authorid ? `&authorid=${encodeURIComponent(authorid)}` : ""}&__output=11&v2=1&_=${Date.now()}`;
-  let r = await ngaFetch(`/read.php?${q}`);
+  // 用 POST。手机上的 CDN 会把不同 tid 的 GET /read.php 回成同一篇
+  let r = await ngaFetch("/read.php", postRead(tid, page, authorid, true));
   let text = await r.text();
   let d = parseNgaJson(text);
   if (!d) {
-    r = await ngaFetch(`/read.php?${q}&__output=11&rand=${Math.floor(Math.random() * 1000)}`);
+    r = await ngaFetch("/read.php", postRead(tid, page, authorid, true));
     text = await r.text();
     d = parseNgaJson(text);
   }
@@ -318,7 +335,7 @@ function showView(v) {
 }
 
 async function fetchPageHtml(tid, page, authorid) {
-  const r = await ngaFetch(`/read.php?tid=${encodeURIComponent(tid)}&page=${encodeURIComponent(page)}${authorid ? `&authorid=${encodeURIComponent(authorid)}` : ""}&_=${Date.now()}`);
+  const r = await ngaFetch("/read.php", postRead(tid, page, authorid, false));
   const html = new TextDecoder("gbk").decode(await r.arrayBuffer());
   const tm = html.match(/<title>([^<]*)<\/title>/);
   const title = tm ? decodeEntities(tm[1]).replace(/\s*NGA玩家社区.*$/, "").trim() : "";
@@ -401,48 +418,35 @@ function addPosts(d) {
   Object.assign(st.users, d.users);
   for (const p of d.posts) st.posts.set(p.lou, p);
 }
-// 帖号、引用原文号、楼层上的帖号、标题，有一个对上就是这篇。都没有帖号时也放行
+// 返回的帖号必须就是请求的那一篇。标题只在响应里没有帖号时才用来判断
 function pageMatches(d, tid) {
   const want = String(tid);
-  if (d && (d.tid === want || d.quoted === want)) return true;
-  const ids = [...new Set(((d && d.posts) || []).map((p) => p.threadTid).filter(Boolean))];
-  if (ids.includes(want)) return true;
+  if (!d) return false;
+  const ids = [...new Set((d.posts || []).map((p) => p.threadTid).filter(Boolean))];
+  if (d.tid === want || d.quoted === want || ids.includes(want)) return true;
+  if (d.tid || d.quoted || ids.length) return false;
   const expect = knownTitle(want).replace(/\s+/g, "");
-  const got = String((d && d.title) || "").replace(/\s+/g, "");
-  const head = expect.slice(0, 8);
-  if (head && got && (expect === got || got.slice(0, 8) === head || got.includes(head))) return true;
-  if (!ids.length && !(d && d.tid)) return true;
-  return false;
+  const got = String(d.title || "").replace(/\s+/g, "");
+  return Boolean(expect && got && (expect === got || expect.slice(0, 12) === got.slice(0, 12)));
 }
 
-// JSON 对不上时改读网页。末页接口串帖时，再用第一页算出的页码去取最后一页。有楼就显示，不再整页报错
+async function loadMatched(tid, page, authorid) {
+  let d = null;
+  try { d = await fetchPage(tid, page, authorid); } catch (e) { d = null; }
+  if (d && pageMatches(d, tid)) return d;
+  const html = await fetchPageHtml(tid, page, authorid);
+  if (html && pageMatches(html, tid)) return html;
+  throw new Error("没有读到这篇帖");
+}
+
+// 不用 page=e。末页参数在合集里会串到别的帖；先取第 1 页算出页码，再取那一页
 async function loadThreadPage(tid, page, authorid) {
-  const attempt = async (p) => {
-    let json = null;
-    let jsonErr = null;
-    try { json = await fetchPage(tid, p, authorid); } catch (e) { jsonErr = e; }
-    if (json && pageMatches(json, tid)) return { ok: json };
-    let html = null;
-    try { html = await fetchPageHtml(tid, p, authorid); } catch (e) { /* 网页失败时继续用 JSON */ }
-    if (html && html.posts && html.posts.length && pageMatches(html, tid)) return { ok: html };
-    return { json, html, jsonErr };
-  };
-  let got = await attempt(page);
-  if (got.ok) return got.ok;
-  if (String(page) === "e") {
-    const first = await attempt(1);
-    if (first.ok) {
-      if (first.ok.pages > 1) {
-        const tail = await attempt(first.ok.pages);
-        if (tail.ok) return tail.ok;
-      }
-      return first.ok;
-    }
-    if (!got.json && !got.html) got = first;
+  if (String(page) !== "e") return loadMatched(tid, page, authorid);
+  const first = await loadMatched(tid, 1, authorid);
+  if (first.pages > 1) {
+    try { return await loadMatched(tid, first.pages, authorid); } catch (e) { return first; }
   }
-  if (got.json && got.json.posts && got.json.posts.length) return got.json;
-  if (got.html && got.html.posts && got.html.posts.length) return got.html;
-  throw got.jsonErr || new Error("没有读到帖子内容");
+  return first;
 }
 
 async function start() {
@@ -1344,8 +1348,11 @@ function rowEl(e) {
   return n.closest("#listFeed .topic[data-tid], #uhFeed .topic[data-tid]");
 }
 function openPressedRow(p) {
+  if (p.tid === openPressedRow.tid && Date.now() - openPressedRow.at < 800) return;
+  openPressedRow.tid = p.tid;
+  openPressedRow.at = Date.now();
   lastArm = null;
-  rowLockUntil = Date.now() + 700;
+  rowLockUntil = Date.now() + 1000;
   if (p.where === "user") {
     uh.scrollY = window.scrollY;
     if (p.pid) return openPostAt(p.tid, p.pid);
@@ -1359,44 +1366,81 @@ function openPressedRow(p) {
   openThread(p.tid);
 }
 // 按下时记下这一行的帖号。列表刷新重排发生在按下和 click 之间时，仍打开按下的那一条
+function armFrom(row, x, y) {
+  const press = {
+    tid: row.getAttribute("data-tid"),
+    pid: row.getAttribute("data-pid") || "",
+    where: row.closest("#uhFeed") ? "user" : "list",
+    x, y, moved: false, at: Date.now(),
+  };
+  rowPress = press;
+  lastArm = press;
+  return press;
+}
+function finishPress(p, cancel, x, y) {
+  rowPress = null;
+  if (!p) return;
+  const moved = cancel || p.moved || Math.hypot(x - p.x, y - p.y) > 14;
+  if (moved) {
+    lastArm = null;
+    rowLockUntil = Date.now() + 400;
+    flushListRender();
+    return;
+  }
+  openPressedRow(p);
+  flushListRender();
+}
 function bindRowPress() {
+  // iOS 的 click 会在松手后重新命中。按下时记下帖号，松手打开这一条，随后的 click 全部丢掉
+  let touchArm = null;
+  document.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) { touchArm = null; return; }
+    const row = rowEl(e);
+    if (!row) { touchArm = null; return; }
+    touchArm = armFrom(row, e.touches[0].clientX, e.touches[0].clientY);
+  }, true);
+  document.addEventListener("touchmove", (e) => {
+    if (!touchArm || touchArm.moved || !e.touches[0]) return;
+    if (Math.hypot(e.touches[0].clientX - touchArm.x, e.touches[0].clientY - touchArm.y) > 14) touchArm.moved = true;
+  }, true);
+  document.addEventListener("touchend", (e) => {
+    const p = touchArm;
+    touchArm = null;
+    const t = e.changedTouches && e.changedTouches[0];
+    finishPress(p, false, t ? t.clientX : (p ? p.x : 0), t ? t.clientY : (p ? p.y : 0));
+  }, true);
+  document.addEventListener("touchcancel", () => {
+    const p = touchArm;
+    touchArm = null;
+    finishPress(p, true, p ? p.x : 0, p ? p.y : 0);
+  }, true);
   document.addEventListener("pointerdown", (e) => {
-    if (e.button != null && e.button !== 0) return;
+    if (e.pointerType === "touch" || (e.button != null && e.button !== 0)) return;
     const row = rowEl(e);
     if (!row) { rowPress = null; return; }
-    rowPress = {
-      tid: row.getAttribute("data-tid"),
-      pid: row.getAttribute("data-pid") || "",
-      where: row.closest("#uhFeed") ? "user" : "list",
-      x: e.clientX, y: e.clientY, moved: false, at: Date.now(),
-    };
-    lastArm = rowPress;
+    armFrom(row, e.clientX, e.clientY);
   }, true);
   document.addEventListener("pointermove", (e) => {
-    if (!rowPress || rowPress.moved) return;
+    if (e.pointerType === "touch" || !rowPress || rowPress.moved) return;
     if (Math.hypot(e.clientX - rowPress.x, e.clientY - rowPress.y) > 14) rowPress.moved = true;
   }, true);
-  const end = (e) => {
+  document.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "touch") return;
     const p = rowPress;
-    rowPress = null;
-    if (!p) return;
-    if (e.type === "pointercancel" || p.moved || Math.hypot(e.clientX - p.x, e.clientY - p.y) > 14) {
-      lastArm = null;
-      rowLockUntil = Date.now() + 400;
-      flushListRender();
-      return;
-    }
-    openPressedRow(p);
-    flushListRender();
-  };
-  document.addEventListener("pointerup", end, true);
-  document.addEventListener("pointercancel", () => end({ type: "pointercancel", clientX: 0, clientY: 0 }), true);
+    finishPress(p, false, e.clientX, e.clientY);
+  }, true);
+  document.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") return;
+    const p = rowPress;
+    finishPress(p, true, p ? p.x : 0, p ? p.y : 0);
+  }, true);
 }
 
 function bindNgaLinks() {
   document.addEventListener("click", (e) => {
-    if (Date.now() < rowLockUntil && st.view === "thread") {
-      const hit = e.target.closest && e.target.closest("a[href], [data-jtid]");
+    // 松手后迟到的 click 会落在刚打开的帖子里，点到引用就跳进别的帖
+    if (Date.now() < rowLockUntil) {
+      const hit = e.target.closest && e.target.closest("#feed, #listFeed, #uhFeed, a[href], [data-jtid]");
       if (hit) { e.preventDefault(); e.stopPropagation(); return; }
     }
     const a = e.target.closest && e.target.closest("a[href]");
