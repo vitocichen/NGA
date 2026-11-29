@@ -35,7 +35,18 @@ SHARED_FILES = ("render.js", "themes.css", "volcore.js", "judge.js", "echarts.mi
 
 def collect(client, tid, authorid, pages, since=0):
     """从最后一页往前取，最多 pages 页；给了 since 时取到早于 since 的楼层为止，并丢掉更早的。"""
-    last = client.page(tid, "e", authorid, fresh=True)
+    try:
+        last = client.page(tid, "e", authorid, fresh=True)
+    except NgaError as e:
+        # 登录态请求末页时，NGA 会对这个超长帖返回 2048。没有末页就只取第 1 页，不能因此停掉整站发布
+        if "2048" not in str(e) and "找不到内容" not in str(e):
+            raise
+        print(f"[{tid}] 末页被拒（{e}），改抓第 1 页")
+        last = client.page(tid, 1, authorid, fresh=True)
+        posts = list(last["posts"])
+        if since:
+            posts = [x for x in posts if x["ts"] >= since]
+        return last, posts, dict(last["users"])
     posts, users = list(last["posts"]), dict(last["users"])
     for p in range(last["page"] - 1, max(0, last["page"] - pages), -1):
         if since and posts and posts[0]["ts"] < since:
@@ -123,8 +134,12 @@ def main():
     else:
         print("未设置 NGA_COOKIE，以游客身份抓取，部分用户名只能显示 UID")
 
-    watch = update_watch(client)
+    watch = []
     index = []
+    try:
+        watch = update_watch(client)
+    except Exception as e:
+        print("读取关注列表失败，继续发布页面：", e)
     for tid in THREADS:
         t = time.time()
         try:
@@ -139,32 +154,51 @@ def main():
               f"昵称 {named}/{len(data['users'])}，{time.time() - t:.1f}s")
         index.append({k: data[k] for k in ("tid", "title", "author", "rows_total", "lastpost")})
         for user in watch:
-            ud = build_user(client, tid, data["title"], data["authorid"], user)
+            try:
+                ud = build_user(client, tid, data["title"], data["authorid"], user)
+            except NgaError as e:
+                print(f"[{tid}] 用户 {user['name']} 抓取失败：{e}")
+                continue
             with open(os.path.join(out, "data", f"{tid}.u{user['uid']}.json"), "w", encoding="utf-8") as f:
                 json.dump(ud, f, ensure_ascii=False, separators=(",", ":"))
             print(f"[{tid}] 用户 {user['name']}：近 {OP_DAYS} 天 {len(ud['posts'])} 帖")
 
-    if not index:
-        sys.exit("所有帖子都抓取失败")
-    with open(os.path.join(out, "data", "index.json"), "w", encoding="utf-8") as f:
-        json.dump({"updated": int(time.time()), "threads": index,
-                   "watch": [{"uid": w["uid"], "name": w["name"]} for w in watch]}, f, ensure_ascii=False)
-    with open(os.path.join(out, "data", "watch.json"), "w", encoding="utf-8") as f:
-        json.dump(watch, f, ensure_ascii=False)
-    with open(os.path.join(out, "data", "smiles.json"), "w", encoding="utf-8") as f:
-        json.dump(client.smiles(), f, ensure_ascii=False)
-    # 实时版以游客身份直连 NGA 拿不到用户名，开页时合并这份（登录身份抓取积累的）昵称表
-    with open(os.path.join(out, "data", "names.json"), "w", encoding="utf-8") as f:
-        json.dump(client.names, f, ensure_ascii=False, separators=(",", ":"))
+    data_dir = os.path.join(out, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    if index:
+        with open(os.path.join(data_dir, "index.json"), "w", encoding="utf-8") as f:
+            json.dump({"updated": int(time.time()), "threads": index,
+                       "watch": [{"uid": w["uid"], "name": w["name"]} for w in watch]}, f, ensure_ascii=False)
+        with open(os.path.join(data_dir, "watch.json"), "w", encoding="utf-8") as f:
+            json.dump(watch, f, ensure_ascii=False)
+        try:
+            with open(os.path.join(data_dir, "smiles.json"), "w", encoding="utf-8") as f:
+                json.dump(client.smiles(), f, ensure_ascii=False)
+        except Exception as e:
+            print("表情表抓取失败：", e)
+        # 实时版以游客身份直连 NGA 拿不到用户名，开页时合并这份（登录身份抓取积累的）昵称表
+        with open(os.path.join(data_dir, "names.json"), "w", encoding="utf-8") as f:
+            json.dump(client.names, f, ensure_ascii=False, separators=(",", ":"))
+    else:
+        print("所有帖子都抓取失败，仍发布手机页面")
+        cached_names = os.path.join(ROOT, "data", "names.json")
+        if os.path.exists(cached_names):
+            shutil.copy2(cached_names, os.path.join(data_dir, "names.json"))
 
+    publish_static(out)
+    print("站点已生成：", out)
+
+
+def publish_static(out):
+    """页面文件和帖子数据分开。抓帖失败也不能挡住 Scriptable 用的 live.html。"""
     here = os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(out, exist_ok=True)
     for name in STATIC_FILES:
         shutil.copy2(os.path.join(here, name), out)
     for shared in SHARED_FILES:
         shutil.copy2(os.path.join(ROOT, "web", shared), out)
     version_assets(os.path.join(out, "live.html"), out, ("themes.css", "m.css", "live.css", "render.js", "live.js"))
     version_assets(os.path.join(out, "stock.html"), out, ("themes.css", "stock.css", "echarts.min.js", "volcore.js", "stock.js", "judge.js"))
-    print("站点已生成：", out)
 
 
 def version_assets(page, out, names):
