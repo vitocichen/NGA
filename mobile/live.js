@@ -152,9 +152,24 @@ function normalize(d) {
 }
 
 // ---------- 版面帖子列表 ----------
-// 不沿用上次的 live_fid：点进别的版再退出后，那个版面号会留下，返回就找不到默认帖
-const lst = { fid: DEFAULT_FID, forum: "", topics: new Map(), page: 0,
-  pages: 1, loading: false, scrollY: 0, refreshedAt: 0, loaded: false };
+// [股市]技术分析是杂谈（fid 510567）里的合集，不是整版杂谈。返回默认帖时进这个合集。
+const STOCK = { fid: DEFAULT_FID, stid: "47206901", name: "[股市]技术分析" };
+const lst = { board: { ...STOCK }, fid: STOCK.fid, stid: STOCK.stid, forum: STOCK.name, topics: new Map(), page: 0,
+  pages: 1, loading: false, scrollY: 0, refreshedAt: 0, loaded: false, picked: false };
+const brd = { cats: [], recent: [], scrollY: 0, loaded: false, loading: false, error: "", query: "" };
+
+function asBoard(x) {
+  if (x && typeof x === "object") {
+    const b = { fid: String(x.fid || ""), stid: String(x.stid || ""), name: x.name || "", info: x.info || "" };
+    if (b.stid === STOCK.stid || (b.fid === STOCK.fid && !b.stid)) return { ...STOCK, info: b.info || "" };
+    if (!b.name && FORUM_NAMES[b.fid]) b.name = FORUM_NAMES[b.fid];
+    return b;
+  }
+  const fid = String(x || DEFAULT_FID);
+  if (fid === STOCK.fid) return { ...STOCK };
+  return { fid, stid: "", name: FORUM_NAMES[fid] || "", info: "" };
+}
+function boardKey(b) { return `${b.stid || ""}#${b.fid}`; }
 
 function decodeEntities(s) {
   const t = document.createElement("textarea");
@@ -162,16 +177,18 @@ function decodeEntities(s) {
   return t.value;
 }
 
-async function fetchList(fid, page) {
-  const r = await ngaFetch(`/thread.php?fid=${fid}&page=${page}&__output=11`);
+async function fetchList(page) {
+  const q = lst.stid ? `stid=${encodeURIComponent(lst.stid)}` : `fid=${encodeURIComponent(lst.fid)}`;
+  const r = await ngaFetch(`/thread.php?${q}&page=${page}&__output=11`);
   const d = JSON.parse((await r.text()).replace(/^\s*window\.script_muti_get_var_store\s*=\s*/, ""));
   if (d.error) throw new Error(String(Array.isArray(d.error) ? d.error[0] : d.error[0]).replace(/^\d+:/, ""));
   const data = d.data || d;
   let rows = data.__T || [];
   rows = Array.isArray(rows) ? rows : Object.values(rows);
   const per = data.__T__ROWS_PAGE || 35;
+  const f = data.__F || {};
   return {
-    forum: (data.__F && data.__F.name) || "",
+    forum: f.set_topic_subject || f.name || "",
     pages: Math.max(1, Math.ceil((data.__ROWS || rows.length) / per)),
     topics: rows.filter((t) => t && t.tid).map((t) => ({
       tid: String(t.tid), subject: decodeEntities(t.subject), author: t.author || "", authorid: String(t.authorid || ""),
@@ -205,8 +222,8 @@ function renderList(updated) {
   const list = [...lst.topics.values()].sort((a, b) => b.lastpost - a.lastpost);
   $("#listFeed").innerHTML = list.map((t) => topicHtml(t, updated && updated.has(t.tid))).join("")
     || `<div class="empty">${lst.loading ? "加载中…" : "没有帖子"}</div>`;
-  const forum = FORUM_NAMES[lst.fid] || lst.forum;
-  $("#listTitle").textContent = forum ? `${forum} · 帖子列表` : "帖子列表";
+  const forum = lst.forum || (lst.board && lst.board.name) || FORUM_NAMES[lst.fid] || "";
+  $("#listTitle").textContent = forum || "帖子列表";
   $("#listMore").textContent = lst.loading ? "加载中…" : lst.page >= lst.pages ? "没有更多了" : "继续下滑加载更多";
 }
 
@@ -215,8 +232,8 @@ async function loadListPage() {
   lst.loading = true;
   renderList();
   try {
-    const d = await fetchList(lst.fid, lst.page + 1);
-    lst.forum = d.forum || lst.forum;
+    const d = await fetchList(lst.page + 1);
+    if (!lst.forum) lst.forum = d.forum;
     lst.pages = d.pages;
     lst.page += 1;
     for (const t of d.topics) if (!lst.topics.has(t.tid)) lst.topics.set(t.tid, t);
@@ -232,8 +249,8 @@ async function loadListPage() {
 async function refreshList() {
   if (lst.loading) return -1;
   try {
-    const d = await fetchList(lst.fid, 1);
-    lst.forum = d.forum || lst.forum;
+    const d = await fetchList(1);
+    if (!lst.forum) lst.forum = d.forum;
     lst.pages = d.pages;
     const updated = new Set();
     for (const t of d.topics) {
@@ -251,11 +268,12 @@ async function refreshList() {
   }
 }
 
-async function showList(fid) {
-  if (fid && fid !== lst.fid) {
-    Object.assign(lst, { fid, forum: "", topics: new Map(), page: 0, pages: 1, loaded: false, scrollY: 0 });
-  }
-  st.threadScroll = window.scrollY;
+async function showList(boardOrFid) {
+  const b = asBoard(boardOrFid);
+  if (boardKey(b) !== boardKey(lst.board)) {
+    Object.assign(lst, { board: b, fid: b.fid, stid: b.stid, forum: b.name || "", topics: new Map(), page: 0, pages: 1, loaded: false, scrollY: 0 });
+  } else if (b.name) lst.forum = b.name;
+  if (st.view === "thread") st.threadScroll = window.scrollY;
   showView("list");
   if (!lst.loaded) {
     lst.loaded = true;
@@ -267,11 +285,14 @@ async function showList(fid) {
   }
 }
 
-// view：thread=帖子，list=版面帖子列表，user=个人主页
+// view：thread=帖子，list=版面帖子列表，boards=全部版面，user=个人主页
 function showView(v) {
   if (st.view === "user") uh.scrollY = window.scrollY;
+  if (st.view === "list") lst.scrollY = window.scrollY;
+  if (st.view === "boards") brd.scrollY = window.scrollY;
   st.view = v;
   const thread = v === "thread";
+  ["#boardTop", "#boardFeed"].forEach((s) => $(s).classList.toggle("hidden", v !== "boards"));
   ["#listTop", "#listFeed", "#listMore"].forEach((s) => $(s).classList.toggle("hidden", v !== "list"));
   ["#userTop", "#uhFeed", "#uhMore"].forEach((s) => $(s).classList.toggle("hidden", v !== "user"));
   ["#top", "#feed", "#topMore", "#more", "#newTip"].forEach((s) => $(s).classList.toggle("hidden", !thread || (s === "#newTip")));
@@ -606,11 +627,128 @@ function resetHome() {
     localStorage.setItem("live_fid", DEFAULT_FID);
   } catch (e) { /* 隐私模式写不了时忽略 */ }
 }
-// 返回：默认帖固定回技术分析版；从版面点进来的回那个列表；从别的帖链过来、还没打开过列表的，直接回默认帖
+// 帖子 → 当前版的帖子列表（默认帖固定是股市合集）；帖子列表 → 全部版面
 function backFromThread() {
-  if (String(st.tid) === HOME_TID) return showList(DEFAULT_FID);
-  if (lst.loaded) return showList(lst.fid);
-  openThread(HOME_TID);
+  if (String(st.tid) === HOME_TID) return showList(STOCK);
+  if (lst.picked) return showList(lst.board);
+  if (st.fid && String(st.fid) !== STOCK.fid) return showList(String(st.fid));
+  return showList(STOCK);
+}
+function backFromList() {
+  showBoards();
+}
+
+function loadRecent() {
+  try {
+    const a = JSON.parse(localStorage.getItem("live_recent_boards") || "[]");
+    if (Array.isArray(a) && a.length) return a.map(asBoard).filter((x) => x.fid && x.name);
+  } catch (e) { /* 坏数据就当没有 */ }
+  return [{ ...STOCK }];
+}
+function rememberRecent(board) {
+  const cur = asBoard(board);
+  if (!cur.name) return;
+  brd.recent = [cur, ...loadRecent().filter((x) => boardKey(x) !== boardKey(cur))].slice(0, 12);
+  try { localStorage.setItem("live_recent_boards", JSON.stringify(brd.recent)); } catch (e) { /* 忽略 */ }
+}
+function openBoard(board) {
+  lst.picked = true;
+  rememberRecent(board);
+  showList(board);
+}
+
+function iconHtml(fid, name) {
+  const letter = esc((name || "?").trim().slice(0, 1) || "?");
+  const src = `https://img4.nga.cn/ngabbs/nga_classic/f/app/${encodeURIComponent(fid)}.png`;
+  return `<span class="bico"><span>${letter}</span><img alt="" loading="lazy" src="${src}"></span>`;
+}
+function boardButton(f, cls) {
+  const info = f.info ? `<small>${esc(f.info)}</small>` : "";
+  return `<button class="${cls}" data-fid="${esc(f.fid)}" data-stid="${esc(f.stid || "")}" data-name="${esc(f.name)}">
+    ${iconHtml(f.fid, f.name)}${cls === "brow" ? `<span class="btext"><b>${esc(f.name)}</b>${info}</span>` : `<span class="name">${esc(f.name)}</span>`}
+  </button>`;
+}
+function matchBoard(f, q) {
+  if (!q) return true;
+  return (f.name || "").toLowerCase().includes(q) || (f.info || "").toLowerCase().includes(q);
+}
+function renderBoards() {
+  const q = brd.query.toLowerCase();
+  const recent = (brd.recent.length ? brd.recent : loadRecent()).filter((f) => matchBoard(f, q));
+  let html = "";
+  if (recent.length) {
+    html += `<h4 class="bsec">最近访问</h4><div class="recent-row">${recent.map((f) => boardButton(f, "recent-item")).join("")}</div>`;
+  }
+  let any = false;
+  for (const c of brd.cats) {
+    for (const g of c.groups) {
+      const forums = g.forums.filter((f) => matchBoard(f, q));
+      if (!forums.length) continue;
+      any = true;
+      html += `<h4 class="bsec">${esc(g.name || c.name)}</h4>${forums.map((f) => boardButton(f, "brow")).join("")}`;
+    }
+  }
+  if (brd.loading && !brd.cats.length) html += `<div class="empty">正在读取版面…</div>`;
+  else if (brd.error && !brd.cats.length) html += `<div class="empty">${esc(brd.error)}<br><button data-retry="1" type="button">重试</button></div>`;
+  else if (q && !any && !recent.length) html += `<div class="empty">没有叫「${esc(brd.query)}」的版面</div>`;
+  else if (!brd.loading && !any && !recent.length) html += `<div class="empty">没有版面</div>`;
+  $("#boardFeed").innerHTML = html;
+}
+function pinStock(cats) {
+  const stock = { ...STOCK, info: "" };
+  for (const c of cats) {
+    for (const g of c.groups) {
+      if (g.forums.some((f) => f.fid === "-7" || f.name === "网事杂谈")) {
+        if (!g.forums.some((f) => f.stid === STOCK.stid)) g.forums.unshift(stock);
+        return cats;
+      }
+    }
+  }
+  cats.unshift({ name: "常用", groups: [{ name: "常用", forums: [stock] }] });
+  return cats;
+}
+async function loadBoards() {
+  brd.loading = true;
+  brd.error = "";
+  brd.recent = loadRecent();
+  renderBoards();
+  try {
+    const r = await ngaFetch("/app_api.php?__lib=home&__act=category&__output=11");
+    const d = parseNgaJson(await r.text());
+    if (!d || d.error) {
+      const msg = d && d.error ? String(Array.isArray(d.error) ? d.error[0] : d.error) : "版面列表无法解析";
+      throw new Error(msg.replace(/^\d+:/, ""));
+    }
+    const cats = (Array.isArray(d.data) ? d.data : []).map((c) => ({
+      name: c.name || "",
+      groups: (c.groups || []).map((g) => {
+        const seen = new Set();
+        const forums = [];
+        for (const f of g.forums || []) {
+          const b = asBoard({ fid: f.fid, stid: f.stid || "", name: f.name || "", info: f.info || "" });
+          if (!b.fid || !b.name || seen.has(boardKey(b))) continue;
+          seen.add(boardKey(b));
+          forums.push(b);
+        }
+        return { name: g.name || "", forums };
+      }).filter((g) => g.forums.length),
+    })).filter((c) => c.groups.length);
+    brd.cats = pinStock(cats);
+  } catch (e) {
+    brd.error = `读取版面失败：${e.message}`;
+    if (!brd.cats.length) brd.cats = pinStock([]);
+  } finally {
+    brd.loading = false;
+    renderBoards();
+  }
+}
+async function showBoards() {
+  showView("boards");
+  window.scrollTo(0, brd.scrollY || 0);
+  if (!brd.loaded) {
+    brd.loaded = true;
+    await loadBoards();
+  } else renderBoards();
 }
 function openThread(tid) {
   st.tid = String(tid);
@@ -765,7 +903,7 @@ function openUserHome(u, kind = "topics") {
 }
 
 function leaveUserHome() {
-  if (uh.from === "list") return showList(lst.fid || DEFAULT_FID);
+  if (uh.from === "list") return showList(lst.board);
   showView("thread");
   window.scrollTo(0, st.threadScroll || 0);
 }
@@ -1073,6 +1211,7 @@ window.__androidBack = () => {
   }
   if (st.view === "user") { leaveUserHome(); return true; }
   if (st.view === "thread") { backFromThread(); return true; }
+  if (st.view === "list") { backFromList(); return true; }
   return false;
 };
 
@@ -1088,7 +1227,7 @@ function bindPull() {
   window.addEventListener("touchstart", (e) => {
     startY = null;
     dist = 0;
-    if (e.touches.length !== 1 || st.pulling || st.view === "user") return;
+    if (e.touches.length !== 1 || st.pulling || st.view === "user" || st.view === "boards") return;
     const atEdge = list() ? window.scrollY <= 0 : (isAtBottom() && !st.jump && !st.loading);
     if (atEdge) startY = e.touches[0].clientY;
   }, { passive: true });
@@ -1130,10 +1269,12 @@ function bindNgaLinks() {
     const file = u.pathname.split("/").pop();
     if (file === "thread.php") {
       const fid = u.searchParams.get("fid");
-      if (!fid) return;
+      const stid = u.searchParams.get("stid");
+      if (!fid && !stid) return;
       e.preventDefault();
       e.stopPropagation();
-      showList(fid);
+      lst.picked = true;
+      showList(stid ? { fid: fid || "", stid, name: "" } : fid);
       return;
     }
     if (file !== "read.php") return;
@@ -1162,6 +1303,20 @@ function bind() {
   bindNgaLinks();
   $$(".menuBtn").forEach((b) => b.onclick = () => { checkAccount(); $("#menuPanel").classList.remove("hidden"); });
   $("#backBtn").onclick = () => backFromThread();
+  $("#listBack").onclick = () => backFromList();
+  $("#boardSearch").addEventListener("input", () => {
+    brd.query = $("#boardSearch").value.trim();
+    renderBoards();
+  });
+  $("#boardFeed").addEventListener("click", (e) => {
+    if (e.target.closest("[data-retry]")) return loadBoards();
+    const b = e.target.closest("[data-fid]");
+    if (!b) return;
+    openBoard({ fid: b.dataset.fid, stid: b.dataset.stid || "", name: b.dataset.name || "" });
+  });
+  $("#boardFeed").addEventListener("error", (e) => {
+    if (e.target instanceof HTMLImageElement) e.target.remove();
+  }, true);
   $("#homeThread").onclick = () => {
     $("#menuPanel").classList.add("hidden");
     openThread(HOME_TID);
@@ -1170,6 +1325,7 @@ function bind() {
     const t = e.target.closest(".topic[data-tid]");
     if (!t) return;
     lst.scrollY = window.scrollY;
+    lst.picked = true;
     openThread(t.dataset.tid);
   });
   new IntersectionObserver((ents) => {

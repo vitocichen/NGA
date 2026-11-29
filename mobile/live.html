@@ -12,8 +12,20 @@
 <link rel="stylesheet" href="https://vitocichen.github.io/NGA/live.css">
 </head>
 <body>
+<header id="boardTop" class="hidden">
+  <div class="bar">
+    <div class="list-title">版面</div>
+    <button class="menuBtn" title="更多">⋯</button>
+  </div>
+  <div class="bar">
+    <input id="boardSearch" class="board-search" type="search" placeholder="搜索版面" enterkeyhint="search">
+  </div>
+</header>
+<main id="boardFeed" class="hidden"></main>
+
 <header id="listTop" class="hidden">
   <div class="bar">
+    <button id="listBack" title="返回版面">‹</button>
     <div id="listTitle" class="list-title">帖子列表</div>
     <button class="menuBtn" title="更多">⋯</button>
   </div>
