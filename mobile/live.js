@@ -133,6 +133,7 @@ function normalize(d) {
     posts.push({
       pid: r.pid || 0, lou: Number(r.lou), authorid: String(r.authorid || ""), ts: r.postdatetimestamp || 0,
       time: r.postdate || "", subject: r.subject || "", content, score: r.score || 0, alterinfo: r.alterinfo || "",
+      threadTid: r.tid ? String(r.tid) : "",
     });
   }
   const users = {};
@@ -145,6 +146,7 @@ function normalize(d) {
   const total = d.__ROWS || posts.length;
   saveNames();
   return {
+    // __T.tid 在合集里有时是合集号，不是这篇帖。楼层上的 tid 才是这篇帖的编号
     tid: String(topic.tid || ""),
     title: topic.subject || "", author: topic.author || "", authorid: String(topic.authorid || ""),
     fid: String(topic.fid || (d.__F && d.__F.fid) || ""),
@@ -391,6 +393,17 @@ function addPosts(d) {
   Object.assign(st.users, d.users);
   for (const p of d.posts) st.posts.set(p.lou, p);
 }
+// 只在楼层明确属于别的帖时才拒绝。__T.tid 可能是合集号，不能拿它把正常帖子挡掉
+function pageMatches(d, tid) {
+  const want = String(tid);
+  const ids = [...new Set((d.posts || []).map((p) => p.threadTid).filter(Boolean))];
+  if (ids.includes(want)) return true;
+  const expect = knownTitle(want).replace(/\s+/g, "");
+  const got = String(d.title || "").replace(/\s+/g, "");
+  if (expect && got && (expect === got || expect.slice(0, 10) === got.slice(0, 10))) return true;
+  if (!ids.length) return true;
+  return false;
+}
 
 async function start() {
   const gen = ++st.gen;
@@ -402,9 +415,10 @@ async function start() {
   st.loading = true;
   renderAll();
   try {
-    const d = await fetchPage(st.tid, "e", st.authorid);
+    const want = String(st.tid);
+    const d = await fetchPage(want, "e", st.authorid);
     if (gen !== st.gen) return;
-    if (d.tid && d.tid !== String(st.tid)) throw new Error("NGA 返回了别的帖子");
+    if (!pageMatches(d, want)) throw new Error("NGA 返回了别的帖子");
     const same = st.topic && st.topic.tid === st.tid;
     st.topic = { tid: st.tid, title: d.title || (same ? st.topic.title : ""), author: d.author || (same ? st.topic.author : ""),
       authorid: d.authorid || (same ? st.topic.authorid : ""), rows: d.rows };
@@ -1041,7 +1055,7 @@ async function openPostAt(tid, pid) {
     if (!page) { try { page = await pidPage(pid); } catch (e) { page = null; } }
     const d = await fetchPage(tid, page || "e", null);
     if (gen !== st.gen) return;
-    if (d.tid && d.tid !== String(tid)) throw new Error("NGA 返回了别的帖子");
+    if (!pageMatches(d, tid)) throw new Error("NGA 返回了别的帖子");
     st.topic = { tid, title: d.title, author: d.author, authorid: d.authorid, rows: d.rows };
     st.per = d.per;
     st.fid = THREAD_BOARDS[String(tid)] || d.fid || st.fid;
