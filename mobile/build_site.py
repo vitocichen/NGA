@@ -202,14 +202,19 @@ def publish_static(out):
 
 
 def version_assets(page, out, names):
-    """给页面引用的脚本和样式加上按内容算的版本号（绝对路径 /NGA/x 和相对路径 x 都处理）。
-    手机每次都取最新的页面，但脚本和样式会被缓存 10 分钟；不加版本号时新页面会配上旧脚本而卡死。"""
+    """Pages 的 CDN 会忽略查询参数，?v= 换不掉旧脚本。版本号写进文件名，新页面才会拉到新文件。"""
     with open(page, encoding="utf-8") as f:
         html = f.read()
     for name in names:
-        with open(os.path.join(out, name), "rb") as f:
-            ver = hashlib.sha1(f.read()).hexdigest()[:10]
-        html = re.sub(rf'(["/]){re.escape(name)}"', rf'\g<1>{name}?v={ver}"', html)
+        src = os.path.join(out, name)
+        with open(src, "rb") as f:
+            raw = f.read()
+        ver = hashlib.sha1(raw).hexdigest()[:10]
+        stem, ext = os.path.splitext(name)
+        hashed = f"{stem}.{ver}{ext}"
+        with open(os.path.join(out, hashed), "wb") as f:
+            f.write(raw)
+        html = re.sub(rf'(["/]){re.escape(name)}"', rf'\g<1>{hashed}"', html)
     with open(page, "w", encoding="utf-8") as f:
         f.write(html)
 

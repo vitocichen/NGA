@@ -85,8 +85,9 @@ function parseNgaJson(text) {
 }
 
 async function fetchPage(tid, page, authorid) {
-  const q = `tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`;
-  let r = await ngaFetch(`/read.php?${q}&__output=11`);
+  // _ 用来避开 CDN 把不同帖子的 read.php 回包串在一起
+  const q = `tid=${encodeURIComponent(tid)}&page=${encodeURIComponent(page)}${authorid ? `&authorid=${encodeURIComponent(authorid)}` : ""}&__output=11&v2=1&_=${Date.now()}`;
+  let r = await ngaFetch(`/read.php?${q}`);
   let text = await r.text();
   let d = parseNgaJson(text);
   if (!d) {
@@ -145,9 +146,11 @@ function normalize(d) {
   const per = d.__R__ROWS_PAGE || 20;
   const total = d.__ROWS || posts.length;
   saveNames();
+  // 官方说明：quote_from 不是 0 时，实际帖号是 quote_from，__T.tid 可能是引用壳或合集号
+  const quoted = topic.quote_from && String(topic.quote_from) !== "0" ? String(topic.quote_from) : "";
   return {
-    // __T.tid 在合集里有时是合集号，不是这篇帖。楼层上的 tid 才是这篇帖的编号
-    tid: String(topic.tid || ""),
+    tid: topic.tid ? String(topic.tid) : "",
+    quoted,
     title: topic.subject || "", author: topic.author || "", authorid: String(topic.authorid || ""),
     fid: String(topic.fid || (d.__F && d.__F.fid) || ""),
     page: d.__PAGE || 1, pages: Math.max(1, Math.ceil(total / per)), rows: total, per, posts, users,
@@ -315,20 +318,22 @@ function showView(v) {
 }
 
 async function fetchPageHtml(tid, page, authorid) {
-  const r = await ngaFetch(`/read.php?tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`);
+  const r = await ngaFetch(`/read.php?tid=${encodeURIComponent(tid)}&page=${encodeURIComponent(page)}${authorid ? `&authorid=${encodeURIComponent(authorid)}` : ""}&_=${Date.now()}`);
   const html = new TextDecoder("gbk").decode(await r.arrayBuffer());
   const tm = html.match(/<title>([^<]*)<\/title>/);
   const title = tm ? decodeEntities(tm[1]).replace(/\s*NGA玩家社区.*$/, "").trim() : "";
-  // setDefault(版面, 合集, 帖子号, 楼主 uid, ...)
-  const dm = html.match(/commonui\.postArg\.setDefault\(\s*(\d+)\s*,\s*\d+\s*,\s*\d+\s*,\s*(\d+)/);
-  const fm = html.match(/__CURRENT_FID\s*=\s*(\d+)/);
+  // setDefault(版面, 合集号, 帖子号, 楼主 uid, ...)。第二个数是合集，第三个数才是这篇帖
+  const sm = html.match(/commonui\.postArg\.setDefault\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-?\d+)/);
+  const realTid = sm ? sm[3] : "";
+  const dm = sm ? [sm[0], sm[1], sm[4]] : null;
+  const fm = html.match(/__CURRENT_FID\s*=\s*(-?\d+)/);
   const procRe = /commonui\.postArg\.proc\(\s*(\d+)\s*,(?:\s*\$\('[^']*'\)\s*,){7}\s*[^,]*,[^,]*,\s*(\d+)\s*,\s*(\d+)\s*,\s*[^,]*,\s*'(-?\d+)'\s*,\s*(\d+)\s*,\s*'([^']*)'\s*,\s*'(\d*)'\s*,\s*'([^']*)'/g;
   const rows = [];
   for (const m of html.matchAll(procRe)) {
     const [, lou, pid, , uid, ts, score, , alter] = m;
     const date = html.match(new RegExp(`id='postdate${lou}'[^>]*>([^<]+)<`));
     const content = html.match(new RegExp(`id='postcontent${lou}'[^>]*>([\\s\\S]*?)</(?:span|p)>`));
-    rows.push({ lou, pid, authorid: uid, postdatetimestamp: Number(ts), postdate: date ? date[1].trim() : "",
+    rows.push({ lou, pid, tid: realTid, authorid: uid, postdatetimestamp: Number(ts), postdate: date ? date[1].trim() : "",
       content: content ? content[1] : "", score: Number(score.split(",")[1] || 0), alterinfo: alter });
   }
   const um = html.match(/commonui\.userInfo\.setAll\(\s*(\{[\s\S]*?\})\s*\)\s*\n/);
@@ -337,8 +342,11 @@ async function fetchPageHtml(tid, page, authorid) {
   const pm = html.match(/__PAGE\s*=\s*\{0:'[^']*',1:(\d+),2:(\d+),3:(\d+)\}/);
   const [pages, cur, per] = pm ? pm.slice(1).map(Number) : [1, 1, 20];
   return normalize({
-    __T: st.topic && st.topic.tid === String(tid) ? { subject: st.topic.title || title, author: st.topic.author, authorid: st.topic.authorid }
-      : { subject: title, authorid: dm ? dm[2] : "", fid: dm ? dm[1] : fm ? fm[1] : "" },
+    __T: {
+      tid: realTid, subject: title, authorid: dm ? dm[2] : "",
+      fid: dm ? dm[1] : fm ? fm[1] : "",
+      author: st.topic && st.topic.tid === String(tid) ? st.topic.author : "",
+    },
     __R: rows, __U: users, __PAGE: cur, __R__ROWS_PAGE: per,
     __ROWS: cur >= pages ? (pages - 1) * per + rows.length : pages * per,
   });
@@ -393,16 +401,48 @@ function addPosts(d) {
   Object.assign(st.users, d.users);
   for (const p of d.posts) st.posts.set(p.lou, p);
 }
-// 只在楼层明确属于别的帖时才拒绝。__T.tid 可能是合集号，不能拿它把正常帖子挡掉
+// 帖号、引用原文号、楼层上的帖号、标题，有一个对上就是这篇。都没有帖号时也放行
 function pageMatches(d, tid) {
   const want = String(tid);
-  const ids = [...new Set((d.posts || []).map((p) => p.threadTid).filter(Boolean))];
+  if (d && (d.tid === want || d.quoted === want)) return true;
+  const ids = [...new Set(((d && d.posts) || []).map((p) => p.threadTid).filter(Boolean))];
   if (ids.includes(want)) return true;
   const expect = knownTitle(want).replace(/\s+/g, "");
-  const got = String(d.title || "").replace(/\s+/g, "");
-  if (expect && got && (expect === got || expect.slice(0, 10) === got.slice(0, 10))) return true;
-  if (!ids.length) return true;
+  const got = String((d && d.title) || "").replace(/\s+/g, "");
+  const head = expect.slice(0, 8);
+  if (head && got && (expect === got || got.slice(0, 8) === head || got.includes(head))) return true;
+  if (!ids.length && !(d && d.tid)) return true;
   return false;
+}
+
+// JSON 对不上时改读网页。末页接口串帖时，再用第一页算出的页码去取最后一页。有楼就显示，不再整页报错
+async function loadThreadPage(tid, page, authorid) {
+  const attempt = async (p) => {
+    let json = null;
+    let jsonErr = null;
+    try { json = await fetchPage(tid, p, authorid); } catch (e) { jsonErr = e; }
+    if (json && pageMatches(json, tid)) return { ok: json };
+    let html = null;
+    try { html = await fetchPageHtml(tid, p, authorid); } catch (e) { /* 网页失败时继续用 JSON */ }
+    if (html && html.posts && html.posts.length && pageMatches(html, tid)) return { ok: html };
+    return { json, html, jsonErr };
+  };
+  let got = await attempt(page);
+  if (got.ok) return got.ok;
+  if (String(page) === "e") {
+    const first = await attempt(1);
+    if (first.ok) {
+      if (first.ok.pages > 1) {
+        const tail = await attempt(first.ok.pages);
+        if (tail.ok) return tail.ok;
+      }
+      return first.ok;
+    }
+    if (!got.json && !got.html) got = first;
+  }
+  if (got.json && got.json.posts && got.json.posts.length) return got.json;
+  if (got.html && got.html.posts && got.html.posts.length) return got.html;
+  throw got.jsonErr || new Error("没有读到帖子内容");
 }
 
 async function start() {
@@ -416,9 +456,8 @@ async function start() {
   renderAll();
   try {
     const want = String(st.tid);
-    const d = await fetchPage(want, "e", st.authorid);
+    const d = await loadThreadPage(want, "e", st.authorid);
     if (gen !== st.gen) return;
-    if (!pageMatches(d, want)) throw new Error("NGA 返回了别的帖子");
     const same = st.topic && st.topic.tid === st.tid;
     st.topic = { tid: st.tid, title: d.title || (same ? st.topic.title : ""), author: d.author || (same ? st.topic.author : ""),
       authorid: d.authorid || (same ? st.topic.authorid : ""), rows: d.rows };
@@ -460,7 +499,7 @@ async function loadOlder(gen, silent) {
   try {
     const pages = [];
     for (let p = st.loPage - 1; p >= 1 && pages.length < BATCH_PAGES; p--) pages.push(p);
-    const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, st.authorid)));
+    const ds = await Promise.all(pages.map((p) => loadThreadPage(st.tid, p, st.authorid)));
     if (gen !== st.gen) return;
     const keep = document.documentElement.scrollHeight - window.scrollY;
     ds.forEach(addPosts);
@@ -486,11 +525,11 @@ async function refresh(manual) {
   }
   try {
     const before = new Set(st.posts.keys());
-    const last = await fetchPage(st.tid, "e", st.authorid);
+    const last = await loadThreadPage(st.tid, "e", st.authorid);
     st.topic.rows = last.rows;
     const pages = [];
     for (let p = st.hiPage; p < last.page; p++) pages.push(p);
-    const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, st.authorid)));
+    const ds = await Promise.all(pages.map((p) => loadThreadPage(st.tid, p, st.authorid)));
     ds.forEach(addPosts);
     addPosts(last);
     st.hiPage = st.lastPage = last.page;
@@ -564,7 +603,7 @@ async function jumpTo(t) {
   st.done = false;
   renderAll();
   try {
-    const d = await fetchPage(st.tid, page, null);
+    const d = await loadThreadPage(st.tid, page, null);
     if (gen !== st.gen) return;
     addPosts(d);
     st.loPage = st.hiPage = d.page;
@@ -593,7 +632,7 @@ async function loadNewer(gen) {
   try {
     const pages = [];
     for (let p = st.hiPage + 1; p <= st.lastPage && pages.length < BATCH_PAGES; p++) pages.push(p);
-    const ds = await Promise.all(pages.map((p) => fetchPage(st.tid, p, null)));
+    const ds = await Promise.all(pages.map((p) => loadThreadPage(st.tid, p, null)));
     if (gen !== st.gen) return;
     ds.forEach(addPosts);
     if (pages.length) st.hiPage = Math.max(...pages);
@@ -1053,9 +1092,8 @@ async function openPostAt(tid, pid) {
   try {
     let page = pid === "0" ? 1 : null;
     if (!page) { try { page = await pidPage(pid); } catch (e) { page = null; } }
-    const d = await fetchPage(tid, page || "e", null);
+    const d = await loadThreadPage(tid, page || "e", null);
     if (gen !== st.gen) return;
-    if (!pageMatches(d, tid)) throw new Error("NGA 返回了别的帖子");
     st.topic = { tid, title: d.title, author: d.author, authorid: d.authorid, rows: d.rows };
     st.per = d.per;
     st.fid = THREAD_BOARDS[String(tid)] || d.fid || st.fid;
