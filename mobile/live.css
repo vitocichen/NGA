@@ -66,6 +66,28 @@
 .blist .brow { padding: 8px 10px; gap: 10px; }
 .searching .bnav-item.on { background: transparent; border-left-color: transparent; color: var(--ink); font-weight: 400; }
 #boardFeed .empty { padding: 28px 16px; text-align: center; color: var(--muted); }
+
+/* 收藏：帖子页星标、长按菜单的关注、版面页「我的收藏」 */
+.fav-star { height: 34px; padding: 0 10px; flex: none; font-size: 20px; line-height: 1; color: var(--muted); }
+.fav-star.on { color: #e0a400; }
+#sheetFollow { font-weight: 700; color: #b77900; }
+.bnav-item.fav { font-weight: 700; color: #b77900; }
+.fav-tabs { display: flex; gap: 6px; margin: 10px 10px 4px; }
+.fav-tabs button { flex: 1; height: 30px; border-radius: 15px; font-size: 13px; }
+.fav-tabs button.on { background: var(--brown2); border-color: var(--brown2); color: var(--on-accent); font-weight: 700; }
+.fav-card { margin: 8px 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.fav-card b { display: block; font-size: 15px; color: var(--ink); line-height: 1.45; word-break: break-word; }
+.fav-card small { display: block; margin-top: 3px; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fav-card .act { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.fav-card .act button { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: 14px; }
+.fav-tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 700; background: #f3d9a4; color: #7a4a00; vertical-align: 2px; }
+.fav-person { display: flex; align-items: center; gap: 10px; }
+.fav-person .av { position: relative; width: 40px; height: 40px; flex: none; border-radius: 50%; overflow: hidden; display: flex; align-items: center; justify-content: center;
+  font-weight: 700; font-size: 17px; background: var(--btn); color: var(--brown); }
+.fav-person .av img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.fav-person .new { margin-left: auto; padding: 0 7px; border-radius: 9px; font-size: 11px; font-weight: 700; background: #d9534f; color: #fff; white-space: nowrap; }
+.fav-note { margin: 8px 12px; font-size: 12px; color: var(--muted); }
+.fav-note.err { color: var(--op); }
 #boardFeed .empty button { margin-top: 10px; }
 .row-l { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0; }
 .row-l select { height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--input); color: var(--ink); }

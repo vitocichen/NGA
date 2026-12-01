@@ -691,11 +691,12 @@ function setAuto() {
 
 // ---------- 帖子与用户 ----------
 function knownTitle(tid) {
-  const t = lst.topics.get(tid) || PRESETS.find((x) => x.tid === tid);
+  const t = lst.topics.get(tid) || PRESETS.find((x) => x.tid === tid) || fav.threads.find((x) => x.tid === tid);
   return t ? (t.subject || t.title) : "";
 }
 function setTitle(title) {
   $("#threadTitle").textContent = title || knownTitle(st.tid) || `帖子 ${st.tid}`;
+  updateFavStar();
 }
 function rememberThread(tid, title) {
   if (title && tid === st.tid) setTitle(title);
@@ -709,6 +710,7 @@ function resetHome() {
 }
 // 帖子 → 当前版的帖子列表（默认帖固定是股市合集）；帖子列表 → 全部版面
 function backFromThread() {
+  if (st.fromFav) return showBoards();
   if (String(st.tid) === HOME_TID) return showList(STOCK);
   if (lst.picked) return showList(lst.board);
   if (st.fid && String(st.fid) !== STOCK.fid) return showList(String(st.fid));
@@ -755,7 +757,8 @@ function matchBoard(f, q) {
 // 左侧分类导航：「最近访问」+ 每个分区下的小组（分区只有一个小组时直接显示一个按钮）；右侧只列选中小组的版面。
 // 搜索时右侧改为全部分区里的匹配结果。
 function boardNav() {
-  let html = `<button class="bnav-item${brd.sel === "recent" ? " on" : ""}" data-sel="recent" type="button">最近访问</button>`;
+  let html = `<button class="bnav-item fav${brd.sel === "fav" ? " on" : ""}" data-sel="fav" type="button">★ 我的收藏</button>`
+    + `<button class="bnav-item${brd.sel === "recent" ? " on" : ""}" data-sel="recent" type="button">最近访问</button>`;
   brd.cats.forEach((c, ci) => {
     if (c.groups.length > 1) html += `<div class="bnav-cat">${esc(c.name)}</div>`;
     c.groups.forEach((g, gi) => {
@@ -783,6 +786,7 @@ function boardList() {
     }
     return html || `<div class="empty">没有叫「${esc(brd.query)}」的版面</div>`;
   }
+  if (brd.sel === "fav") return favListHtml();
   if (brd.sel === "recent") return `<h4 class="bsec">最近访问</h4>${recent.map((f) => boardButton(f, "brow")).join("") || '<div class="empty">还没有访问过版面</div>'}`;
   const [ci, gi] = brd.sel.split("-").map(Number);
   const c = brd.cats[ci], g = c && c.groups[gi];
@@ -791,7 +795,7 @@ function boardList() {
 }
 function renderBoards() {
   // 上次选的分类不存在了（版面目录变了）就回到「最近访问」
-  if (brd.sel !== "recent") {
+  if (brd.sel !== "recent" && brd.sel !== "fav") {
     const [ci, gi] = brd.sel.split("-").map(Number);
     if (brd.cats.length && !(brd.cats[ci] && brd.cats[ci].groups[gi])) brd.sel = "recent";
   }
@@ -808,6 +812,7 @@ function selectBoardGroup(sel) {
   $("#boardSearch").value = "";
   renderBoards();
   window.scrollTo(0, 0);
+  if (sel === "fav") favRefresh();
 }
 function pinStock(cats) {
   const stock = { ...STOCK, info: "" };
@@ -860,6 +865,7 @@ async function loadBoards() {
 async function showBoards() {
   showView("boards");
   window.scrollTo(0, brd.scrollY || 0);
+  if (brd.sel === "fav") favRefresh();
   if (!brd.loaded) {
     brd.loaded = true;
     await loadBoards();
@@ -867,6 +873,7 @@ async function showBoards() {
 }
 function openThread(tid) {
   st.tid = String(tid);
+  st.fromFav = false;
   if (st.tid === HOME_TID) {
     st.fid = DEFAULT_FID;
     resetHome();
@@ -1019,6 +1026,7 @@ function openUserHome(u, kind = "topics") {
 
 function leaveUserHome() {
   if (uh.from === "list") return showList(lst.board);
+  if (uh.from === "boards") return showBoards();
   showView("thread");
   window.scrollTo(0, st.threadScroll || 0);
 }
@@ -1126,6 +1134,7 @@ async function pidPage(pid) {
 async function openPostAt(tid, pid) {
   const back = homeBack();
   st.tid = String(tid);
+  st.fromFav = false;
   if (st.tid === HOME_TID) st.fid = DEFAULT_FID;
   showView("thread");
   setMode("all");
@@ -1171,6 +1180,8 @@ function openUserSheet(u, inThread) {
   $("#sheetOnly").classList.toggle("hidden", !inThread);
   $("#sheetHome").onclick = () => { $("#userSheet").classList.add("hidden"); openUserHome(u); };
   $("#sheetOnly").onclick = () => { $("#userSheet").classList.add("hidden"); onlyUser(u); };
+  $("#sheetFollow").textContent = favHasUser(u.uid) ? "★ 已关注（点此取消）" : "☆ 关注此人";
+  $("#sheetFollow").onclick = () => { $("#userSheet").classList.add("hidden"); favToggleUser(u); };
   $("#userSheet").classList.remove("hidden");
 }
 function bindLongPress() {
@@ -1238,6 +1249,243 @@ function bindUserHome() {
   new IntersectionObserver((ents) => {
     if (st.view === "user" && ents.some((e) => e.isIntersecting)) loadUserHome();
   }, { rootMargin: `0px 0px ${PREFETCH_PX}px 0px` }).observe($("#uhMore"));
+}
+
+// ---------- 收藏：帖子和关注的人 ----------
+// 存在 NGA 账号里（默认收藏夹 / 关注列表），NGA 网页、官方 App、电脑版都能看到；本机缓存一份，打开时先显示。
+// 未登录时只存在本机。接口：topic_favor_v2 add/del（folder=0 即默认收藏夹）、thread.php?favor=0、follow_v2 follow（type 1 关注 / 8 取消）/ get_follow。
+const FAV_STALE = 60000, FAV_USER_TTL = 10 * 60000, FAV_USER_MAX = 12;
+const fav = { threads: [], users: [], userLast: {}, tab: "threads", loadedAt: 0, loading: false, error: "" };
+try {
+  const saved = JSON.parse(localStorage.getItem("live_fav") || "{}");
+  for (const k of ["threads", "users", "userLast", "tab"]) if (saved[k]) fav[k] = saved[k];
+} catch (e) { /* 坏缓存就当没有 */ }
+function favSave() {
+  try { localStorage.setItem("live_fav", JSON.stringify({ threads: fav.threads, users: fav.users, userLast: fav.userLast, tab: fav.tab })); } catch (e) { /* 存满时忽略 */ }
+}
+// 看过的时间点：帖子按最后回复时间、人按最新发言时间，用来标「新回复 / N 条新发言」
+function favSeen() { try { return JSON.parse(localStorage.getItem("live_fav_seen") || "{}"); } catch (e) { return {}; } }
+function favMarkSeen(key, ts) {
+  if (!ts) return;
+  const s = favSeen();
+  s[key] = ts;
+  try { localStorage.setItem("live_fav_seen", JSON.stringify(s)); } catch (e) { /* 忽略 */ }
+}
+const favHasThread = (tid) => fav.threads.some((t) => t.tid === String(tid));
+const favHasUser = (uid) => fav.users.some((u) => u.uid === String(uid));
+
+async function nukePost(lib, act, form) {
+  const r = await fetch(`/nuke.php?__lib=${lib}&__act=${act}&__output=11`, { method: "POST", credentials: "include", cache: "no-store", body: new URLSearchParams(form) });
+  const d = parseNgaJson(new TextDecoder("gbk").decode(await r.arrayBuffer()));
+  if (!d) throw new Error(`NGA 返回内容无法解析（HTTP ${r.status}）`);
+  if (d.error) throw new Error(String(Array.isArray(d.error) ? d.error[0] : d.error).replace(/^\d+:/, ""));
+  return d.data;
+}
+
+async function favLoad() {
+  if (!loggedUid() || fav.loading) return;
+  fav.loading = true;
+  fav.error = "";
+  favRender();
+  try {
+    const [tr, us] = await Promise.all([
+      ngaFetch("/thread.php?favor=0&__output=11").then(async (r) => parseNgaJson(await r.text())),
+      nukePost("follow_v2", "get_follow", { page: 1 }),
+    ]);
+    if (!tr || tr.error) throw new Error(tr && tr.error ? String(Array.isArray(tr.error) ? tr.error[0] : tr.error).replace(/^\d+:/, "") : "收藏列表无法解析");
+    const data = tr.data || tr;
+    let rows = data.__T || [];
+    rows = Array.isArray(rows) ? rows : Object.values(rows);
+    fav.threads = rows.filter((t) => t && t.tid).map((t) => ({
+      tid: String(t.tid), subject: decodeEntities(t.subject), author: t.author || "",
+      forum: String((t.parent && t.parent["2"]) || ""), lastpost: t.lastpost || 0, replies: t.replies || 0,
+    }));
+    fav.users = (Array.isArray(us) && Array.isArray(us[0]) ? us[0] : []).filter((u) => u && u.uid)
+      .map((u) => ({ uid: String(u.uid), name: u.username || "", avatar: u.avatar || "" }));
+    fav.users.forEach((u) => learnName(u.uid, u.name));
+    saveNames();
+    fav.loadedAt = Date.now();
+    favSave();
+  } catch (e) {
+    fav.error = e.message;
+  } finally {
+    fav.loading = false;
+    updateFavStar();
+    favRender();
+    if (fav.tab === "users") favLoadUserLast();
+  }
+}
+function favRefresh() {
+  if (Date.now() - fav.loadedAt > FAV_STALE) favLoad();
+  else if (fav.tab === "users") favLoadUserLast();
+}
+function favRender() {
+  if (st.view === "boards" && brd.sel === "fav") renderBoards();
+}
+function updateFavStar() {
+  const b = $("#favBtn");
+  if (!b) return;
+  const on = favHasThread(st.tid);
+  b.textContent = on ? "★" : "☆";
+  b.classList.toggle("on", on);
+  b.title = on ? "取消收藏" : "收藏本帖";
+}
+
+// 先改界面，接口失败再撤回
+async function favToggleThread(tid = st.tid) {
+  tid = String(tid);
+  const on = favHasThread(tid);
+  const before = fav.threads.slice();
+  const cur = st.topic && String(st.topic.tid) === tid ? st.topic : null;
+  if (on) fav.threads = fav.threads.filter((t) => t.tid !== tid);
+  else {
+    fav.threads.unshift({ tid, subject: (cur && cur.title) || knownTitle(tid) || `帖子 ${tid}`, author: (cur && cur.author) || "",
+      forum: "", lastpost: nowTs(), replies: (cur && cur.rows) || 0 });
+    favMarkSeen(`t${tid}`, nowTs());
+  }
+  favSave();
+  updateFavStar();
+  favRender();
+  if (!loggedUid()) return toast(on ? "已取消收藏（未登录，只存在这台手机上）" : "已收藏（未登录，只存在这台手机上）");
+  try {
+    if (on) await nukePost("topic_favor_v2", "del", { tidarray: tid, folder: 0, page: 1 });
+    else await nukePost("topic_favor_v2", "add", { folder: 0, tid, pid: 0 });
+    toast(on ? "已取消收藏" : "已收藏到你的 NGA 账号，电脑版和 NGA App 也能看到");
+  } catch (e) {
+    fav.threads = before;
+    favSave();
+    updateFavStar();
+    favRender();
+    toast(`${on ? "取消收藏" : "收藏"}失败：${e.message}`, 5000);
+  }
+}
+async function favToggleUser(u) {
+  const uid = String(u.uid), on = favHasUser(uid);
+  const before = fav.users.slice();
+  if (on) fav.users = fav.users.filter((x) => x.uid !== uid);
+  else fav.users.unshift({ uid, name: u.name || names[uid] || `UID:${uid}`, avatar: "" });
+  favSave();
+  favRender();
+  if (!loggedUid()) return toast(on ? `已取消关注 ${u.name}（只存在这台手机上）` : `已关注 ${u.name}（未登录，只存在这台手机上）`);
+  try {
+    await nukePost("follow_v2", "follow", { id: uid, type: on ? 8 : 1, raw: 3 });
+    toast(on ? `已取消关注 ${u.name}` : `已关注 ${u.name}，NGA 账号同步`);
+  } catch (e) {
+    fav.users = before;
+    favSave();
+    favRender();
+    toast(`${on ? "取消关注" : "关注"}失败：${e.message}`, 5000);
+  }
+}
+
+// 关注的人的最新发言：用「他的回复」第一页（按用户查询，NGA 限流很紧，所以 10 分钟缓存、逐个串行、最多前 12 人、被限流就停）
+const favPlain = (s) => String(s || "").replace(/\[quote\][\s\S]*?\[\/quote\]/g, "").replace(/\[b\]Reply to[\s\S]*?\[\/b\]/g, "")
+  .replace(/\[[^\]]*\]/g, "").replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").trim();
+let favUserBusy = false;
+async function favLoadUserLast() {
+  if (favUserBusy || !loggedUid()) return;
+  favUserBusy = true;
+  try {
+    for (const u of fav.users.slice(0, FAV_USER_MAX)) {
+      if (st.view !== "boards" || brd.sel !== "fav" || fav.tab !== "users") break;
+      const c = fav.userLast[u.uid];
+      if (c && Date.now() - c.at < FAV_USER_TTL) continue;
+      try {
+        const d = await fetchUserHome(u.uid, "replies", 1);
+        const list = d.items.slice(0, 20).map((x) => ({ ts: x.ts, tid: x.tid, subject: x.subject, text: favPlain(x.content).slice(0, 60) }));
+        fav.userLast[u.uid] = { at: Date.now(), list };
+        // 第一次加载不标新发言，从现在开始算
+        if (list[0] && !favSeen()[`u${u.uid}`]) favMarkSeen(`u${u.uid}`, list[0].ts);
+        favSave();
+        favRender();
+      } catch (e) {
+        if (e.retry) break;
+      }
+    }
+  } finally {
+    favUserBusy = false;
+  }
+}
+
+function favListHtml() {
+  const seen = favSeen();
+  const tabs = `<div class="fav-tabs"><button data-favtab="threads" class="${fav.tab === "threads" ? "on" : ""}" type="button">帖子 ${fav.threads.length}</button>`
+    + `<button data-favtab="users" class="${fav.tab === "users" ? "on" : ""}" type="button">关注的人 ${fav.users.length}</button></div>`;
+  const note = !loggedUid() ? '<div class="fav-note">未登录：收藏只存在这台手机上。登录 NGA 后会存到账号里，各设备同步。</div>'
+    : fav.error ? `<div class="fav-note err">和 NGA 同步失败：${esc(fav.error)}，下面是本机缓存 <button data-favreload type="button">重试</button></div>`
+    : fav.loading ? '<div class="fav-note">正在从 NGA 同步…</div>' : "";
+  if (fav.tab === "threads") {
+    const list = fav.threads.map((t) => {
+      const isNew = t.lastpost && seen[`t${t.tid}`] && t.lastpost > seen[`t${t.tid}`];
+      return `<div class="fav-card" data-favtid="${esc(t.tid)}"><b>${esc(t.subject || `帖子 ${t.tid}`)}${isNew ? '<span class="fav-tag">新回复</span>' : ""}</b>
+        <small>${esc([t.forum, t.author].filter(Boolean).join(" · "))}</small>
+        <small>${t.replies ? `${t.replies} 回复` : ""}${t.lastpost ? ` · 最后回复 ${ago(t.lastpost)}` : ""}</small>
+        <div class="act"><button data-favdel="${esc(t.tid)}" type="button">取消收藏</button></div></div>`;
+    }).join("");
+    return tabs + note + (list || '<div class="empty">还没有收藏帖子。在帖子页点右上角 ☆ 收藏</div>');
+  }
+  const list = fav.users.map((u) => {
+    const last = fav.userLast[u.uid];
+    const top = last && last.list[0];
+    const seenTs = seen[`u${u.uid}`] || 0;
+    const newN = last && seenTs ? last.list.filter((x) => x.ts > seenTs).length : 0;
+    const name = u.name || names[u.uid] || `UID:${u.uid}`;
+    const av = /^https:/.test(u.avatar) ? `<img alt="" src="${esc(u.avatar)}">` : "";
+    return `<div class="fav-card"><div class="fav-person"><span class="av">${esc(name.replace(/^[-_]/, "").slice(0, 1))}${av}</span>
+        <span><b>${esc(name)}</b><small>UID ${esc(u.uid)}</small></span>${newN ? `<span class="new">${newN} 条新发言</span>` : ""}</div>
+      <small>${top ? `最新：${esc(top.text || "（图片或引用）")}` : loggedUid() ? "最新发言加载中…" : ""}</small>
+      ${top ? `<small>${ago(top.ts)} · ${esc(top.subject)}</small>` : ""}
+      <div class="act"><button data-favhome="${esc(u.uid)}" data-name="${esc(name)}" type="button">个人主页 ›</button>
+        <button data-favonly="${esc(u.uid)}" data-name="${esc(name)}" type="button">只看他在「自立自强」</button>
+        <button data-unfollow="${esc(u.uid)}" data-name="${esc(name)}" type="button">取消关注</button></div></div>`;
+  }).join("");
+  return tabs + note + (list || '<div class="empty">还没有关注的人。长按帖子里的用户名，选「关注此人」</div>')
+    + (fav.users.length > FAV_USER_MAX ? `<div class="fav-note">只自动加载前 ${FAV_USER_MAX} 人的最新发言（NGA 对按用户查询限流）</div>` : "");
+}
+
+function favClick(e) {
+  const tab = e.target.closest("[data-favtab]");
+  if (tab) {
+    fav.tab = tab.dataset.favtab;
+    favSave();
+    renderBoards();
+    if (fav.tab === "users") favLoadUserLast();
+    return true;
+  }
+  if (e.target.closest("[data-favreload]")) { favLoad(); return true; }
+  const del = e.target.closest("[data-favdel]");
+  if (del) {
+    favToggleThread(del.dataset.favdel);
+    return true;
+  }
+  const un = e.target.closest("[data-unfollow]");
+  if (un) {
+    if (confirm(`取消关注 ${un.dataset.name}？`)) favToggleUser({ uid: un.dataset.unfollow, name: un.dataset.name });
+    return true;
+  }
+  const home = e.target.closest("[data-favhome]");
+  if (home) {
+    const last = fav.userLast[home.dataset.favhome];
+    if (last && last.list[0]) favMarkSeen(`u${home.dataset.favhome}`, last.list[0].ts);
+    openUserHome({ uid: home.dataset.favhome, name: home.dataset.name }, "replies");
+    return true;
+  }
+  const only = e.target.closest("[data-favonly]");
+  if (only) {
+    openThread(HOME_TID);
+    st.fromFav = true;
+    onlyUser({ uid: only.dataset.favonly, name: only.dataset.name });
+    return true;
+  }
+  const card = e.target.closest("[data-favtid]");
+  if (card) {
+    const t = fav.threads.find((x) => x.tid === card.dataset.favtid);
+    if (t) favMarkSeen(`t${t.tid}`, t.lastpost);
+    openThread(card.dataset.favtid);
+    st.fromFav = true;
+    return true;
+  }
+  return false;
 }
 
 // ---------- NGA 登录 ----------
@@ -1418,6 +1666,7 @@ function bind() {
   bindNgaLinks();
   $$(".menuBtn").forEach((b) => b.onclick = () => { checkAccount(); $("#menuPanel").classList.remove("hidden"); });
   $("#backBtn").onclick = () => backFromThread();
+  $("#favBtn").onclick = () => favToggleThread();
   $("#listBack").onclick = () => backFromList();
   $("#boardSearch").addEventListener("input", () => {
     brd.query = $("#boardSearch").value.trim();
@@ -1425,6 +1674,7 @@ function bind() {
   });
   $("#boardFeed").addEventListener("click", (e) => {
     if (e.target.closest("[data-retry]")) return loadBoards();
+    if (brd.sel === "fav" && !brd.query && favClick(e)) return;
     const nav = e.target.closest("[data-sel]");
     if (nav) return selectBoardGroup(nav.dataset.sel);
     const b = e.target.closest("[data-fid]");
@@ -1581,4 +1831,5 @@ function bind() {
   if (remoteNames) names = { ...remoteNames, ...names };
   await start();
   setAuto();
+  favLoad();
 })();
