@@ -215,8 +215,9 @@ function decodeEntities(s) {
   return t.value;
 }
 
-async function fetchList(page) {
-  const q = lst.stid ? `stid=${encodeURIComponent(lst.stid)}` : `fid=${encodeURIComponent(lst.fid)}`;
+// key 必须按 UTF-8 编码：GBK 编码的中文关键词 NGA 会直接忽略，返回全站帖子
+async function fetchList(page, key) {
+  const q = (lst.stid ? `stid=${encodeURIComponent(lst.stid)}` : `fid=${encodeURIComponent(lst.fid)}`) + (key ? `&key=${encodeURIComponent(key)}` : "");
   const r = await ngaFetch(`/thread.php?${q}&page=${page}&__output=11`);
   const d = JSON.parse((await r.text()).replace(/^\s*window\.script_muti_get_var_store\s*=\s*/, ""));
   if (d.error) throw new Error(String(Array.isArray(d.error) ? d.error[0] : d.error[0]).replace(/^\d+:/, ""));
@@ -244,10 +245,11 @@ const ago = (ts) => {
   return fmt(ts);
 };
 
-function topicHtml(t, updated) {
+function topicHtml(t, updated, mark) {
   const pages = Math.ceil((t.replies + 1) / 20);
+  const title = mark ? esc(t.subject).replace(new RegExp(reEsc(esc(mark)), "gi"), (m) => `<mark>${m}</mark>`) : esc(t.subject);
   return `<article class="topic${updated ? " updated" : ""}${t.tid === st.tid ? " current" : ""}" data-tid="${esc(t.tid)}">
-    <div class="t-title">${t.tid === st.tid ? '<span class="t-tag">正在看</span>' : ""}${esc(t.subject)}</div>
+    <div class="t-title">${t.tid === st.tid ? '<span class="t-tag">正在看</span>' : ""}${title}</div>
     <div class="t-meta">
       <span>${esc(t.author)}</span>
       <span class="replies">回复 ${t.replies}${pages > 1 ? `（${pages} 页）` : ""}</span>
@@ -256,7 +258,63 @@ function topicHtml(t, updated) {
   </article>`;
 }
 
+// 版面标题搜索：NGA thread.php 的 key 参数，只匹配标题，多个词时 NGA 返回「没有符合条件的结果」
+const lsr = { q: "", topics: [], page: 0, pages: 1, rows: 0, loading: false, error: "", gen: 0, listScroll: 0 };
+function lsUi() {
+  const focused = document.activeElement === $("#lsInput");
+  $("#lsCancel").classList.toggle("hidden", !lsr.q && !focused);
+  $("#lsClear").classList.toggle("hidden", !$("#lsInput").value);
+}
+async function lsSearch() {
+  const q = $("#lsInput").value.trim();
+  $("#lsInput").blur();
+  if (!q) return lsCancel();
+  if (!lsr.q) lsr.listScroll = window.scrollY;
+  Object.assign(lsr, { q, topics: [], page: 0, pages: 1, rows: 0, error: "", gen: lsr.gen + 1, loading: false });
+  lsUi();
+  window.scrollTo(0, 0);
+  await lsLoadMore();
+}
+async function lsLoadMore() {
+  if (!lsr.q || lsr.loading || lsr.page >= lsr.pages) return;
+  const gen = lsr.gen;
+  lsr.loading = true;
+  renderList();
+  try {
+    const d = await fetchList(lsr.page + 1, lsr.q);
+    if (gen !== lsr.gen) return;
+    lsr.pages = d.pages;
+    lsr.page += 1;
+    const have = new Set(lsr.topics.map((t) => t.tid));
+    lsr.topics.push(...d.topics.filter((t) => !have.has(t.tid)));
+  } catch (e) {
+    if (gen !== lsr.gen) return;
+    if (/没有符合条件/.test(e.message)) lsr.pages = lsr.page;
+    else lsr.error = e.message;
+  } finally {
+    if (gen === lsr.gen) { lsr.loading = false; renderList(); }
+  }
+}
+function lsCancel() {
+  $("#lsInput").value = "";
+  $("#lsInput").blur();
+  const was = !!lsr.q;
+  Object.assign(lsr, { q: "", topics: [], error: "", gen: lsr.gen + 1, loading: false });
+  lsUi();
+  renderList();
+  if (was) window.scrollTo(0, lsr.listScroll);
+}
+function renderSearchList() {
+  const sub = /\s/.test(lsr.q) ? "（NGA 只支持单个词，多个词请去掉空格）" : "";
+  $("#listFeed").innerHTML = (lsr.topics.length ? `<div class="ls-info">标题含「${esc(lsr.q)}」的帖子 · 已显示 ${lsr.topics.length} 个</div>` : "")
+    + (lsr.topics.map((t) => topicHtml(t, false, lsr.q)).join("")
+    || (lsr.loading ? "" : `<div class="empty">${lsr.error ? `搜索失败：${esc(lsr.error)}` : `本版没有标题含「${esc(lsr.q)}」的帖子${sub}`}</div>`));
+  $("#listMore").textContent = lsr.loading ? "搜索中…" : lsr.error && lsr.topics.length ? `加载失败：${lsr.error}`
+    : !lsr.topics.length ? "" : lsr.page >= lsr.pages ? "没有更多了" : "继续下滑加载更多";
+}
+
 function renderList(updated) {
+  if (lsr.q) return renderSearchList();
   const list = [...lst.topics.values()].sort((a, b) => b.lastpost - a.lastpost);
   $("#listFeed").innerHTML = list.map((t) => topicHtml(t, updated && updated.has(t.tid))).join("")
     || `<div class="empty">${lst.loading ? "加载中…" : "没有帖子"}</div>`;
@@ -266,6 +324,7 @@ function renderList(updated) {
 }
 
 async function loadListPage() {
+  if (lsr.q) return lsLoadMore();
   if (lst.loading || lst.page >= lst.pages) return;
   lst.loading = true;
   renderList();
@@ -285,7 +344,7 @@ async function loadListPage() {
 }
 
 async function refreshList() {
-  if (lst.loading) return -1;
+  if (lst.loading || lsr.q) return -1;
   try {
     const d = await fetchList(1);
     if (!lst.forum) lst.forum = d.forum;
@@ -310,6 +369,9 @@ async function showList(boardOrFid) {
   const b = asBoard(boardOrFid);
   if (boardKey(b) !== boardKey(lst.board)) {
     Object.assign(lst, { board: b, fid: b.fid, stid: b.stid, forum: b.name || "", topics: new Map(), page: 0, pages: 1, loaded: false, scrollY: 0 });
+    $("#lsInput").value = "";
+    Object.assign(lsr, { q: "", topics: [], error: "", gen: lsr.gen + 1, loading: false });
+    lsUi();
   } else if (b.name) lst.forum = b.name;
   if (st.view === "thread") st.threadScroll = window.scrollY;
   showView("list");
@@ -1804,7 +1866,7 @@ function bindPull() {
   window.addEventListener("touchstart", (e) => {
     startY = null;
     dist = 0;
-    if (e.touches.length !== 1 || st.pulling || sr.open || st.view === "user" || st.view === "boards") return;
+    if (e.touches.length !== 1 || st.pulling || sr.open || st.view === "user" || st.view === "boards" || (list() && lsr.q)) return;
     const atEdge = list() ? window.scrollY <= 0 : (isAtBottom() && !st.jump && !st.loading);
     if (atEdge) startY = e.touches[0].clientY;
   }, { passive: true });
@@ -1919,6 +1981,14 @@ function bind() {
     selectBoardGroup("fav");
   };
   $("#favOpen").onclick = openFav;
+  const li = $("#lsInput");
+  li.addEventListener("focus", lsUi);
+  li.addEventListener("input", lsUi);
+  // 失焦会先于「取消」的点击触发，晚一点再收起按钮，否则按钮先消失、点击落空
+  li.addEventListener("blur", () => setTimeout(lsUi, 250));
+  li.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); lsSearch(); } });
+  $("#lsClear").onclick = () => { li.value = ""; li.focus(); lsUi(); };
+  $("#lsCancel").onclick = lsCancel;
   $("#searchBtn").onclick = srOpen;
   $("#sGo").onclick = srRun;
   $("#sClose").onclick = srClose;
