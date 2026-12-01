@@ -325,6 +325,7 @@ async function showList(boardOrFid) {
 
 // view：thread=帖子，list=版面帖子列表，boards=全部版面，user=个人主页
 function showView(v) {
+  if (sr.open) srClose();
   if (st.view === "user") uh.scrollY = window.scrollY;
   if (st.view === "list") lst.scrollY = window.scrollY;
   if (st.view === "boards") brd.scrollY = window.scrollY;
@@ -430,7 +431,7 @@ function syncFeed(newLous) {
 // 变化发生在锚点下方时它的位置不变，也就不会滚动。iOS Safari 不支持 CSS overflow-anchor，只能自己做。
 const reading = { pid: null, off: 0 };
 function saveAnchor() {
-  if (st.view !== "thread") return;
+  if (st.view !== "thread" || sr.open) return;
   const top = $("#top").offsetHeight;
   // 楼与楼之间有间隙，点不中就往下多试几处
   for (const dy of [6, 24, 48, 96]) {
@@ -440,7 +441,7 @@ function saveAnchor() {
   }
 }
 function keepReading() {
-  if (st.view !== "thread") return;
+  if (st.view !== "thread" || sr.open) return;
   const a = st.anchor;
   const flash = a && Date.now() < a.until && postByPid(a.pid);
   if (flash) return scrollToEl(flash);
@@ -678,6 +679,7 @@ function goBack() {
 }
 
 function refreshCurrent() {
+  if (sr.open) return;
   if (st.view === "list") refreshList(false); else if (st.view === "thread") refresh(false);
 }
 
@@ -1125,11 +1127,17 @@ function renderUhMore() {
 const homeBack = () => ({ home: { uid: uh.uid, name: names[uh.uid] || uh.name }, kind: uh.kind });
 
 // 回复所在页：NGA 的 read.php?pid=&to=1 会重定向到 read.php?tid=..&page=..
+// 登录状态下 read.php?pid 不再跳到所在页（和 read.php 串帖是同一个问题），游客身份仍会 302 到 page=N，所以先不带 Cookie 查
 async function pidPage(pid) {
-  const r = await fetch(`/read.php?pid=${pid}&to=1`, { credentials: "include", cache: "no-store" });
-  const m = r.url.match(/[?&]page=(\d+)/);
-  try { if (r.body) r.body.cancel(); } catch (e) { /* 忽略 */ }
-  return m ? Number(m[1]) : null;
+  for (const credentials of ["omit", "include"]) {
+    try {
+      const r = await fetch(`/read.php?pid=${pid}&to=1`, { credentials, cache: "no-store" });
+      const m = r.url.match(/[?&]page=(\d+)/);
+      try { if (r.body) r.body.cancel(); } catch (e) { /* 忽略 */ }
+      if (m) return Number(m[1]);
+    } catch (e) { /* 换一种再试 */ }
+  }
+  return null;
 }
 
 async function openPostAt(tid, pid) {
@@ -1598,10 +1606,191 @@ window.__androidBack = () => {
     return true;
   }
   if (st.view === "user") { leaveUserHome(); return true; }
+  if (sr.open) { srClose(); return true; }
   if (st.view === "thread") { backFromThread(); return true; }
   if (st.view === "list") { backFromList(); return true; }
   return false;
 };
+
+// ---------- 帖子内搜索 ----------
+// NGA 没有帖内搜索接口（thread.php 的 key 只按版面搜标题，App 接口忽略关键词），只能从最新页往前逐页拉回来本地匹配。
+// 拉过的整页按「帖号 + 只看谁」缓存，最后一页每次重拉（还在长）
+const SR_GAP = 300, SR_CACHE_MAX = 400;
+const sr = { open: false, running: false, gen: 0, tid: "", q: "", terms: [], results: [], seen: new Set(), done: 0, total: 0,
+  minTs: 0, maxTs: 0, error: "", wait: 0, who: "", authorMode: false, cache: new Map(), cacheKey: "", scrollY: 0, atBottom: true };
+
+function srPlain(s) {
+  let t = String(s || "");
+  for (let i = 0; i < 6 && /\[quote\]/i.test(t); i++) t = t.replace(/\[quote\](?:(?!\[quote\])[\s\S])*?\[\/quote\]/gi, " ");
+  t = t.replace(/\[b\]Reply to \[pid=[\s\S]*?\[\/b\]/gi, " ")
+    .replace(/\[img\][\s\S]*?\[\/img\]/gi, " ")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\[[^\]\n]{1,80}\]/g, "");
+  return decodeEntities(t).replace(/\s+/g, " ").trim();
+}
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function srSnippet(text, terms) {
+  const low = text.toLowerCase();
+  const at = Math.max(0, Math.min(...terms.map((w) => low.indexOf(w)).filter((i) => i >= 0)));
+  const from = Math.max(0, at - 30);
+  const cut = (from ? "…" : "") + text.slice(from, from + 120) + (from + 120 < text.length ? "…" : "");
+  const re = new RegExp(terms.map((w) => reEsc(esc(w))).join("|"), "gi");
+  return esc(cut).replace(re, (m) => `<mark>${m}</mark>`);
+}
+
+function srUi() {
+  const on = sr.open;
+  $("#top .bar.tabs").classList.toggle("hidden", on);
+  $("#top .sbar").classList.toggle("hidden", !on);
+  $("#sStatus").classList.toggle("hidden", !on);
+  $("#sFeed").classList.toggle("hidden", !on);
+  ["#feed", "#topMore", "#more"].forEach((s) => $(s).classList.toggle("hidden", on));
+  $("#jumpBtn").classList.toggle("hidden", on);
+  $("#jumpBack").classList.toggle("hidden", on || !st.backs.length);
+  if (on) $("#newTip").classList.add("hidden");
+}
+function srOpen() {
+  if (st.view !== "thread" || sr.open) return;
+  sr.scrollY = window.scrollY;
+  sr.atBottom = st.atBottom;
+  sr.open = true;
+  if (sr.tid !== st.tid) Object.assign(sr, { tid: st.tid, q: "", results: [], error: "", done: 0, total: 0 });
+  srUi();
+  srRender();
+  window.scrollTo(0, 0);
+  if (!sr.results.length) setTimeout(() => $("#sInput").focus(), 50);
+}
+function srClose() {
+  if (!sr.open) return;
+  sr.gen++;
+  sr.running = false;
+  sr.open = false;
+  $("#sInput").blur();
+  srUi();
+  st.atBottom = sr.atBottom;
+  if (sr.atBottom) scrollToBottom(); else window.scrollTo(0, sr.scrollY);
+}
+
+async function srPage(p, gen) {
+  for (let i = 0; ; i++) {
+    try {
+      const d = await fetchPage(st.tid, p, st.authorid);
+      Object.assign(st.users, d.users);
+      if (p !== "e") {
+        sr.cache.set(p, d);
+        if (sr.cache.size > SR_CACHE_MAX) sr.cache.delete(sr.cache.keys().next().value);
+      }
+      return d;
+    } catch (e) {
+      if (i >= 3 || !/503|429|频繁|过快|限制/.test(e.message)) throw e;
+      for (let s = 10 * (i + 1); s > 0; s--) {
+        if (gen !== sr.gen) throw e;
+        sr.wait = s;
+        srRender();
+        await sleep(1000);
+      }
+      sr.wait = 0;
+    }
+  }
+}
+function srCollect(posts) {
+  for (const p of posts) {
+    if (p.ts) {
+      sr.minTs = sr.minTs ? Math.min(sr.minTs, p.ts) : p.ts;
+      sr.maxTs = Math.max(sr.maxTs, p.ts);
+    }
+    if (sr.seen.has(String(p.pid))) continue;
+    const text = srPlain(p.content);
+    const low = text.toLowerCase();
+    if (!sr.terms.every((w) => low.includes(w))) continue;
+    sr.seen.add(String(p.pid));
+    sr.results.push({ pid: String(p.pid), lou: p.lou, authorid: p.authorid, ts: p.ts, html: srSnippet(text, sr.terms) });
+  }
+  sr.results.sort((a, b) => b.lou - a.lou);
+}
+async function srRun() {
+  if (sr.running) {
+    sr.gen++;
+    sr.running = false;
+    return srRender();
+  }
+  const q = $("#sInput").value.trim();
+  if (!q) return toast("输入要搜索的关键词");
+  if (!st.topic) return toast("帖子还没加载完，稍后再搜");
+  $("#sInput").blur();
+  const gen = ++sr.gen;
+  const key = `${st.tid}|${st.authorid || ""}`;
+  if (sr.cacheKey !== key) { sr.cache = new Map(); sr.cacheKey = key; }
+  const n = Number($("#sRange").value) || 20;
+  Object.assign(sr, { running: true, tid: st.tid, q, terms: q.toLowerCase().split(/\s+/).filter(Boolean), results: [], seen: new Set(),
+    done: 0, total: n, minTs: 0, maxTs: 0, error: "", wait: 0, authorMode: !!st.authorid,
+    who: st.mode === "op" ? "楼主" : st.mode === "user" ? st.user.name : "" });
+  srRender();
+  try {
+    const first = await srPage("e", gen);
+    if (gen !== sr.gen) return;
+    const from = Math.max(1, first.page - n + 1);
+    sr.total = first.page - from + 1;
+    srCollect(first.posts);
+    sr.done = 1;
+    srRender();
+    for (let p = first.page - 1; p >= from; p--) {
+      let d = sr.cache.get(p);
+      if (!d) {
+        await sleep(SR_GAP);
+        if (gen !== sr.gen) return;
+        d = await srPage(p, gen);
+      }
+      if (gen !== sr.gen) return;
+      srCollect(d.posts);
+      sr.done++;
+      srRender();
+    }
+  } catch (e) {
+    if (gen === sr.gen) sr.error = e.message;
+  }
+  if (gen !== sr.gen) return;
+  sr.running = false;
+  srRender();
+}
+
+function srRender() {
+  if (!sr.open) return;
+  $("#sGo").textContent = sr.running ? "停止" : "搜索";
+  const s = $("#sStatus");
+  const who = sr.who ? `，只搜「${sr.who}」的发言` : "";
+  const range = sr.minTs ? `（${fmt(sr.minTs)} ~ ${fmt(sr.maxTs)}）` : "";
+  s.classList.toggle("err", !!sr.error);
+  if (!sr.q) s.textContent = `从最新一页往前搜正文（不含引用）${st.authorid ? `，只搜「${st.mode === "op" ? "楼主" : st.user.name}」的发言` : ""}。约 0.6 秒一页`;
+  else if (sr.error) s.textContent = `搜索中断：${sr.error}（已搜 ${sr.done} 页，找到 ${sr.results.length} 条）`;
+  else if (sr.running) s.textContent = sr.wait ? `NGA 限流，${sr.wait} 秒后继续… 已搜 ${sr.done}/${sr.total} 页，找到 ${sr.results.length} 条`
+    : `正在搜索… 已搜 ${sr.done}/${sr.total} 页，找到 ${sr.results.length} 条${who}`;
+  else s.textContent = `「${sr.q}」共 ${sr.results.length} 条 · 搜了最近 ${sr.done} 页${range}${who}`;
+  const f = $("#sFeed");
+  if (!sr.q) { f.innerHTML = ""; return; }
+  if (!sr.results.length) {
+    f.innerHTML = sr.running ? "" : `<div class="empty">没找到包含「${esc(sr.q)}」的发言${sr.error ? "" : "。可以把右边的范围调大再搜"}</div>`;
+    return;
+  }
+  f.innerHTML = sr.results.map((r) => `<div class="s-item" data-pid="${esc(r.pid)}" data-lou="${r.lou}">
+    <div class="phead"><span class="s-name">${esc(nameOf(r.authorid))}</span><span class="ptime">${shortTime(r.ts)}</span>
+    <span class="floor">${sr.authorMode ? `第${r.lou}帖` : `#${r.lou}`}</span></div>
+    <div class="s-text">${r.html}</div></div>`).join("");
+}
+
+async function srPick(el) {
+  const pid = el.dataset.pid, lou = Number(el.dataset.lou);
+  const authorMode = sr.authorMode;
+  srClose();
+  if (!authorMode) return jumpTo({ pid, page: Math.floor(lou / (st.per || 20)) + 1 });
+  if (postByPid(pid)) return jumpTo({ pid });
+  toast("正在定位这条发言…", 2000);
+  let page = null;
+  try { page = await pidPage(pid); } catch (e) { page = null; }
+  if (!page) return toast("没能定位到这条发言所在的页，稍后再试");
+  jumpTo({ pid, page });
+}
 
 // ---------- 拉动刷新 ----------
 // 帖子页：已经在底部时继续往上拉；帖子列表：已经在顶部时继续往下拉。松手时超过 PULL_PX 就立即刷新
@@ -1615,7 +1804,7 @@ function bindPull() {
   window.addEventListener("touchstart", (e) => {
     startY = null;
     dist = 0;
-    if (e.touches.length !== 1 || st.pulling || st.view === "user" || st.view === "boards") return;
+    if (e.touches.length !== 1 || st.pulling || sr.open || st.view === "user" || st.view === "boards") return;
     const atEdge = list() ? window.scrollY <= 0 : (isAtBottom() && !st.jump && !st.loading);
     if (atEdge) startY = e.touches[0].clientY;
   }, { passive: true });
@@ -1730,6 +1919,11 @@ function bind() {
     selectBoardGroup("fav");
   };
   $("#favOpen").onclick = openFav;
+  $("#searchBtn").onclick = srOpen;
+  $("#sGo").onclick = srRun;
+  $("#sClose").onclick = srClose;
+  $("#sInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); if (!sr.running) srRun(); } });
+  $("#sFeed").addEventListener("click", (e) => { const it = e.target.closest(".s-item"); if (it) srPick(it); });
   $$(".favEntry").forEach((b) => b.onclick = openFav);
   $("#menuClose").onclick = () => $("#menuPanel").classList.add("hidden");
   $("#autoSel").value = localStorage.getItem("live_auto") || "30";

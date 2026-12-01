@@ -5,6 +5,19 @@
 #threadTitle { font-size: 14px; font-weight: 600; }
 .tab-right { display: flex; gap: 6px; flex: none; }
 .favEntry { color: #b77900; }
+.icon-btn { width: 34px; padding: 0; display: flex; align-items: center; justify-content: center; }
+.icon-btn svg { width: 16px; height: 16px; }
+.sbar { gap: 6px; }
+.sbar .board-search { flex: 1; min-width: 0; height: 32px; padding: 0 12px; font-size: 15px; }
+.sbar select { flex: none; height: 32px; padding: 0 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--input); color: var(--ink); font-size: 13px; }
+.s-status { margin: 6px 2px 0; font-size: 12px; color: var(--muted); }
+.s-status.err { color: var(--down, #c0392b); }
+#sFeed { padding: 6px 0; }
+.s-item { margin: 0 8px 8px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.s-item .phead { margin-bottom: 3px; }
+.s-item .s-name { font-weight: 700; color: var(--brown2); }
+.s-item .s-text { font-size: 14.5px; line-height: 1.55; color: var(--ink); word-break: break-all; }
+.s-item mark { padding: 0 1px; border-radius: 3px; background: #ffd54a; color: #3a2a00; }
 #backBtn, #listBack { height: 34px; padding: 0 10px; flex: none; font-size: 22px; line-height: 1; font-weight: 700; }
 .list-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; color: var(--brown); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -19,7 +32,7 @@
 }
 
 /* 顶栏尽量矮，多留地方给帖子 */
-#top .bar:last-child, #listTop .bar:last-child, #userTop .bar:last-child, #boardTop .bar:last-child { margin-bottom: 0; }
+#top .bar.tabs, #top .sbar, #top .bar:last-child, #listTop .bar:last-child, #userTop .bar:last-child, #boardTop .bar:last-child { margin-bottom: 0; }
 #top .seg button, #userTop .seg button { padding: 3px 12px; font-size: 13px; }
 #uhBack { height: 34px; padding: 0 10px; flex: none; font-size: 22px; line-height: 1; font-weight: 700; }
 

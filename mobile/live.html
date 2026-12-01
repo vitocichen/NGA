@@ -48,9 +48,22 @@
     </div>
     <span class="tab-right">
       <button id="homeBtn" class="home-btn hidden" title="查看这个人的所有发帖和回复">主页 ›</button>
+      <button id="searchBtn" class="home-btn icon-btn" title="搜索本帖"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg></button>
       <button class="favEntry home-btn" title="我的收藏">★ 收藏</button>
     </span>
   </div>
+  <div class="bar sbar hidden">
+    <input id="sInput" class="board-search" type="search" placeholder="搜索本帖内容" enterkeyhint="search" autocomplete="off">
+    <select id="sRange" title="搜索范围">
+      <option value="5">5 页</option>
+      <option value="20" selected>20 页</option>
+      <option value="50">50 页</option>
+      <option value="100">100 页</option>
+    </select>
+    <button id="sGo" class="home-btn">搜索</button>
+    <button id="sClose" class="home-btn">取消</button>
+  </div>
+  <div id="sStatus" class="s-status hidden"></div>
 </header>
 
 <header id="userTop" class="hidden">
@@ -73,6 +86,7 @@
 <div id="newTip" class="hidden"></div>
 <div id="topMore"></div>
 <main id="feed"></main>
+<main id="sFeed" class="hidden"></main>
 <div id="more"></div>
 
 <div id="nav">
