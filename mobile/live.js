@@ -930,7 +930,8 @@ async function fetchUserInfo(uid) {
     const data = d && (d.data || d);
     const row = (Array.isArray(data) ? data[0] : data && data[0]) || {};
     if (row.username && !/^UID:?\d+$/.test(row.username)) { learnName(uid, row.username); saveNames(); }
-    const info = { regdate: row.regdate || 0, ipLoc: row.ipLoc || "", group: row.group || "", fans: row.follow_by_num || 0 };
+    const av = typeof row.avatar === "string" && /^https?:\/\//.test(row.avatar) ? row.avatar.replace(/^http:/, "https:") : "";
+    const info = { regdate: row.regdate || 0, ipLoc: row.ipLoc || "", group: row.group || "", fans: row.follow_by_num || 0, avatar: av };
     uq.info.set(uid, info);
     return info;
   } catch (e) {
@@ -1562,11 +1563,32 @@ async function checkAccount() {
     const name = uid && names[uid];
     $("#acctText").textContent = uid ? `已登录：${name || `UID ${uid}`}` : "NGA 账号：未登录";
     $("#loginBtn").textContent = uid ? "重新登录" : "登录 NGA";
-    if (uid && !name) {
-      await fetchUserInfo(uid);
-      if (names[uid] && loggedUid() === uid) $("#acctText").textContent = `已登录：${names[uid]}`;
+    updateAvatarBtn();
+    if (uid && (!name || localStorage.getItem("live_my_avatar_uid") !== uid)) {
+      const info = await fetchUserInfo(uid);
+      if (loggedUid() !== uid) return;
+      if (info) {
+        localStorage.setItem("live_my_avatar", info.avatar || "");
+        localStorage.setItem("live_my_avatar_uid", uid);
+      }
+      if (names[uid]) $("#acctText").textContent = `已登录：${names[uid]}`;
+      updateAvatarBtn();
     }
   } catch (e) { /* 忽略 */ }
+}
+
+const PERSON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>';
+function updateAvatarBtn() {
+  const uid = loggedUid();
+  const av = uid && localStorage.getItem("live_my_avatar_uid") === uid ? localStorage.getItem("live_my_avatar") : "";
+  const name = uid && names[uid];
+  $$(".menuBtn").forEach((b) => {
+    if (av) {
+      b.innerHTML = `<img alt="" src="${esc(av)}">`;
+      b.firstChild.onerror = () => { b.textContent = name ? name.replace(/^[-_]+/, "").slice(0, 1) : ""; if (!name) b.innerHTML = PERSON_SVG; };
+    } else if (name) b.textContent = name.replace(/^[-_]+/, "").slice(0, 1);
+    else b.innerHTML = PERSON_SVG;
+  });
 }
 
 // 安卓 App 的返回键：先关面板，再从帖子回到列表；返回 false 时 App 退出
@@ -1669,6 +1691,7 @@ function bindNgaLinks() {
 function bind() {
   bindNgaLinks();
   $$(".menuBtn").forEach((b) => b.onclick = () => { checkAccount(); $("#menuPanel").classList.remove("hidden"); });
+  updateAvatarBtn();
   $("#backBtn").onclick = () => backFromThread();
   $("#favBtn").onclick = () => favToggleThread();
   $("#listBack").onclick = () => backFromList();
@@ -1702,11 +1725,13 @@ function bind() {
   new IntersectionObserver((ents) => {
     if (st.view === "list" && ents.some((e) => e.isIntersecting)) loadListPage();
   }, { rootMargin: `0px 0px ${PREFETCH_PX}px 0px` }).observe($("#listMore"));
-  $("#favOpen").onclick = () => {
+  const openFav = () => {
     $("#menuPanel").classList.add("hidden");
     showBoards();
     selectBoardGroup("fav");
   };
+  $("#favOpen").onclick = openFav;
+  $$(".favEntry").forEach((b) => b.onclick = openFav);
   $("#menuClose").onclick = () => $("#menuPanel").classList.add("hidden");
   $("#autoSel").value = localStorage.getItem("live_auto") || "30";
   $("#autoSel").onchange = setAuto;
@@ -1841,4 +1866,5 @@ function bind() {
   await start();
   setAuto();
   favLoad();
+  checkAccount();
 })();

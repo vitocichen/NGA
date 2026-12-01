@@ -15,7 +15,7 @@
 <header id="boardTop" class="hidden">
   <div class="bar">
     <div class="list-title">版面</div>
-    <button class="menuBtn" title="更多">⋯</button>
+    <button class="menuBtn" title="账号与设置"></button>
   </div>
   <div class="bar">
     <input id="boardSearch" class="board-search" type="search" placeholder="搜索版面" enterkeyhint="search">
@@ -27,7 +27,7 @@
   <div class="bar">
     <button id="listBack" title="返回版面">‹</button>
     <div id="listTitle" class="list-title">帖子列表</div>
-    <button class="menuBtn" title="更多">⋯</button>
+    <button class="menuBtn" title="账号与设置"></button>
   </div>
 </header>
 <main id="listFeed" class="hidden"></main>
@@ -38,7 +38,7 @@
     <button id="backBtn" title="返回帖子列表">‹</button>
     <div id="threadTitle" class="list-title">加载中…</div>
     <button id="favBtn" class="fav-star" title="收藏本帖">☆</button>
-    <button class="menuBtn" title="更多">⋯</button>
+    <button class="menuBtn" title="账号与设置"></button>
   </div>
   <div class="bar tabs">
     <div class="seg">
@@ -46,7 +46,10 @@
       <button data-mode="op">楼主</button>
       <button data-mode="user" class="user-tab">指定用户</button>
     </div>
-    <button id="homeBtn" class="home-btn hidden" title="查看这个人的所有发帖和回复">主页 ›</button>
+    <span class="tab-right">
+      <button id="homeBtn" class="home-btn hidden" title="查看这个人的所有发帖和回复">主页 ›</button>
+      <button class="favEntry home-btn" title="我的收藏">★ 收藏</button>
+    </span>
   </div>
 </header>
 

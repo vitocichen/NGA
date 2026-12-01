@@ -1,5 +1,10 @@
 /* 实时版在 m.css 基础上的补充 */
-.menuBtn { height: 34px; padding: 0 12px; flex: none; font-size: 18px; line-height: 1; }
+.menuBtn { width: 34px; height: 34px; padding: 0; flex: none; border-radius: 50%; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700; color: var(--brown2); }
+.menuBtn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.menuBtn svg { width: 20px; height: 20px; }
+#threadTitle { font-size: 14px; font-weight: 600; }
+.tab-right { display: flex; gap: 6px; flex: none; }
+.favEntry { color: #b77900; }
 #backBtn, #listBack { height: 34px; padding: 0 10px; flex: none; font-size: 22px; line-height: 1; font-weight: 700; }
 .list-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; color: var(--brown); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
