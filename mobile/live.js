@@ -1577,17 +1577,16 @@ async function checkAccount() {
   } catch (e) { /* 忽略 */ }
 }
 
-const PERSON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>';
+const PERSON_SVG = '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="16" fill="#9aa0a6"/><circle cx="16" cy="12.5" r="5.5" fill="#fff"/><path d="M5.6 26.5C7.6 22 11.5 19.8 16 19.8s8.4 2.2 10.4 6.7A15.9 15.9 0 0 1 16 32a15.9 15.9 0 0 1-10.4-5.5z" fill="#fff"/></svg>';
 function updateAvatarBtn() {
   const uid = loggedUid();
   const av = uid && localStorage.getItem("live_my_avatar_uid") === uid ? localStorage.getItem("live_my_avatar") : "";
-  const name = uid && names[uid];
   $$(".menuBtn").forEach((b) => {
+    b.classList.toggle("guest", !uid);
     if (av) {
       b.innerHTML = `<img alt="" src="${esc(av)}">`;
-      b.firstChild.onerror = () => { b.textContent = name ? name.replace(/^[-_]+/, "").slice(0, 1) : ""; if (!name) b.innerHTML = PERSON_SVG; };
-    } else if (name) b.textContent = name.replace(/^[-_]+/, "").slice(0, 1);
-    else b.innerHTML = PERSON_SVG;
+      b.firstChild.onerror = () => { b.innerHTML = PERSON_SVG; };
+    } else b.innerHTML = PERSON_SVG;
   });
 }
 

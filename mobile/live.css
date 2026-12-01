@@ -1,7 +1,7 @@
 /* 实时版在 m.css 基础上的补充 */
-.menuBtn { width: 34px; height: 34px; padding: 0; flex: none; border-radius: 50%; overflow: hidden; display: flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700; color: var(--brown2); }
-.menuBtn img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.menuBtn svg { width: 20px; height: 20px; }
+.menuBtn { width: 34px; height: 34px; padding: 0; flex: none; border: none; background: none; display: flex; align-items: center; justify-content: center; }
+.menuBtn img, .menuBtn svg { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; display: block; }
+.menuBtn.guest svg { opacity: .55; }
 #threadTitle { font-size: 14px; font-weight: 600; }
 .tab-right { display: flex; gap: 6px; flex: none; }
 .favEntry { color: #b77900; }
