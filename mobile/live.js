@@ -1702,6 +1702,11 @@ function bind() {
   new IntersectionObserver((ents) => {
     if (st.view === "list" && ents.some((e) => e.isIntersecting)) loadListPage();
   }, { rootMargin: `0px 0px ${PREFETCH_PX}px 0px` }).observe($("#listMore"));
+  $("#favOpen").onclick = () => {
+    $("#menuPanel").classList.add("hidden");
+    showBoards();
+    selectBoardGroup("fav");
+  };
   $("#menuClose").onclick = () => $("#menuPanel").classList.add("hidden");
   $("#autoSel").value = localStorage.getItem("live_auto") || "30";
   $("#autoSel").onchange = setAuto;
