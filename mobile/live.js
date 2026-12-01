@@ -1562,6 +1562,10 @@ async function checkAccount() {
     const name = uid && names[uid];
     $("#acctText").textContent = uid ? `已登录：${name || `UID ${uid}`}` : "NGA 账号：未登录";
     $("#loginBtn").textContent = uid ? "重新登录" : "登录 NGA";
+    if (uid && !name) {
+      await fetchUserInfo(uid);
+      if (names[uid] && loggedUid() === uid) $("#acctText").textContent = `已登录：${names[uid]}`;
+    }
   } catch (e) { /* 忽略 */ }
 }
 
