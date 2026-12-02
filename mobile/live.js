@@ -133,10 +133,42 @@ async function fetchPageApp(tid, page, authorid) {
   });
 }
 
-// 游客读帖要带 guestJs Cookie，而浏览器请求没法只去掉登录 Cookie、保留 guestJs，所以手机上不能自动改用游客。
-// NGA 在任何地方退出登录都会让这个登录会话失效，之后这里会自动走游客 read.php
+// 游客读帖要带 guestJs Cookie，而页面里的请求没法只去掉登录 Cookie，所以游客请求交给 Scriptable 启动脚本：
+// 页面把地址放进队列，脚本轮询取走，用原生 Request（不带 WebView 的登录 Cookie）读完再交回。旧版启动脚本没有这座桥
+const nativeQ = { seq: 0, pending: [], wait: new Map() };
+window.__nativeTake = () => JSON.stringify(nativeQ.pending.splice(0));
+window.__nativeDone = (id, status, b64, err) => {
+  const w = nativeQ.wait.get(id);
+  if (!w) return;
+  nativeQ.wait.delete(id);
+  if (err) return w.fail(new Error(err));
+  const bytes = Uint8Array.from(atob(b64 || ""), (c) => c.charCodeAt(0));
+  w.ok({ status, text: new TextDecoder("gbk").decode(bytes) });
+};
+function nativeGuestGet(url) {
+  return new Promise((ok, fail) => {
+    const id = ++nativeQ.seq;
+    nativeQ.wait.set(id, { ok, fail });
+    nativeQ.pending.push({ id, url });
+    setTimeout(() => { if (nativeQ.wait.delete(id)) fail(new Error("启动脚本没有响应")); }, 20000);
+  });
+}
 async function guestOrThrow(tid, page, authorid, loginErr) {
-  throw new Error(`${loginErr}。这是 NGA 登录状态读帖的 bug（官网登录也一样），在 NGA 官网或 App 里退出登录后，这里会自动用游客身份正常读取`);
+  if (!window.__nativeBridge) {
+    throw new Error(`${loginErr}。这是 NGA 登录状态读帖的 bug（官网登录也一样）。更新 Scriptable 启动脚本后会自动改用游客身份读；或者在 NGA 官网退出登录`);
+  }
+  try {
+    const q = `tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`;
+    const r = await nativeGuestGet(`https://bbs.nga.cn/read.php?${q}&__output=11`);
+    const d = parseNgaJson(r.text);
+    if (!d) throw new Error(`HTTP ${r.status}，返回内容无法解析`);
+    if (d.error) throw new Error(String(Array.isArray(d.error) ? d.error[0] : d.error[0]).replace(/^\d+:/, ""));
+    const data = d.data || d;
+    if (data.__T && data.__T.tid && String(data.__T.tid) !== String(tid)) throw new Error(WRONG_THREAD);
+    return normalize(data);
+  } catch (e) {
+    throw new Error(`${loginErr}；游客身份也读不到（${e.message}）`);
+  }
 }
 
 async function fetchPage(tid, page, authorid) {
