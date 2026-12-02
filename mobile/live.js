@@ -100,7 +100,16 @@ function parseNgaJson(text) {
 const WRONG_THREAD = "NGA 返回了别的帖子（NGA 服务器的问题）";
 const BOARD_CLOSED = "这个帖子所在的版面已关闭，NGA 不允许查看";
 const NEED_LOGIN = "这个帖子需要登录 NGA 才能看：点右上角头像 → 登录 NGA";
+const IN_REVIEW = "这个帖子正在 NGA 审核中，暂时看不了（帖主编辑后常会重新审核，过一会儿再点重试）";
+const DELETED = "这个帖子已被删除或暂时隐藏，暂时看不了";
 const APP_RETRY_MS = [0, 300, 600, 1000, 1500, 2000];
+// 帖子本身不可用的几种状态。NGA 串帖时也会随机返回别的帖子的这些状态，所以要看是否多数请求都一样
+const statusKind = (m) => (/版面关闭/.test(m) ? BOARD_CLOSED : /审核/.test(m) ? IN_REVIEW : /删除/.test(m) ? DELETED : "");
+function appFailure(errs) {
+  const kinds = errs.map(statusKind);
+  for (const k of [BOARD_CLOSED, IN_REVIEW, DELETED]) if (kinds.filter((x) => x === k).length * 2 >= kinds.length) return k;
+  return `NGA 服务器不稳定，连续 ${errs.length} 次没读到这个帖子（最后一次：${errs[errs.length - 1]}），稍后再试`;
+}
 async function fetchPageApp(tid, page, authorid) {
   const body = new URLSearchParams({ tid: String(tid), page: String(page) });
   if (authorid) body.set("authorid", String(authorid));
@@ -131,18 +140,18 @@ async function fetchPage(tid, page, authorid) {
         // 「访客不能直接访问」说明登录已失效，退回 read.php
         if (/访客/.test(e.message)) { errs.length = 0; break; }
         errs.push(e.message);
+        // 连续 3 次是同一种「帖子不可用」状态就是真的，不用再试
+        const last = errs.slice(-3).map(statusKind);
+        if (last.length === 3 && last[0] && last.every((k) => k === last[0])) break;
       }
     }
-    if (errs.length) {
-      if (errs.some((m) => /版面关闭/.test(m))) throw new Error(BOARD_CLOSED);
-      throw new Error(`${errs[errs.length - 1]}（已自动重试 ${errs.length} 次）`);
-    }
+    if (errs.length) throw new Error(appFailure(errs));
   }
   try {
     return await fetchPageWeb(tid, page, authorid);
   } catch (e) {
     if (/访客不能/.test(e.message)) throw new Error(NEED_LOGIN);
-    if (/版面关闭/.test(e.message)) throw new Error(BOARD_CLOSED);
+    if (statusKind(e.message)) throw new Error(statusKind(e.message));
     throw e;
   }
 }

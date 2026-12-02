@@ -48,6 +48,27 @@ class NgaError(Exception):
 WRONG_THREAD = "NGA 返回了别的帖子（NGA 服务器的问题）"
 BOARD_CLOSED = "这个帖子所在的版面已关闭，NGA 不允许查看"
 NEED_LOGIN = "这个帖子需要登录 NGA 才能看，请先登录"
+IN_REVIEW = "这个帖子正在 NGA 审核中，暂时看不了（帖主编辑后常会重新审核，过一会儿再点重试）"
+DELETED = "这个帖子已被删除或暂时隐藏，暂时看不了"
+
+
+def _status_kind(msg):
+    """帖子本身不可用的几种状态。NGA 串帖时也会随机返回别的帖子的这些状态，所以要看是否多数请求都一样。"""
+    if "版面关闭" in msg:
+        return BOARD_CLOSED
+    if "审核" in msg:
+        return IN_REVIEW
+    if "删除" in msg:
+        return DELETED
+    return None
+
+
+def _app_failure(errs):
+    kinds = [_status_kind(m) for m in errs]
+    for k in (BOARD_CLOSED, IN_REVIEW, DELETED):
+        if kinds.count(k) * 2 >= len(kinds):
+            return k
+    return f"NGA 服务器不稳定，连续 {len(errs)} 次没读到这个帖子（最后一次：{errs[-1]}），稍后点重试"
 # 12-02 起 App 接口也会串帖（实测 15%~45%），另有偶发的「帖子被删除」等错误码，每次独立，重试即可
 APP_RETRY_DELAYS = (0, 0.3, 0.6, 1.0, 1.5, 2.0)
 
@@ -266,10 +287,12 @@ class NgaClient:
                         errs = []
                         break
                     errs.append(str(e))
+                    # 连续 3 次是同一种「帖子不可用」状态就是真的，不用再试
+                    last = [_status_kind(m) for m in errs[-3:]]
+                    if len(last) == 3 and last[0] and last.count(last[0]) == 3:
+                        break
             if data is None and errs:
-                if any("版面关闭" in m for m in errs):
-                    raise NgaError(BOARD_CLOSED)
-                raise NgaError(f"{errs[-1]}（已自动重试 {len(errs)} 次）")
+                raise NgaError(_app_failure(errs))
         if data is None:
             url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11"
             if authorid:
@@ -282,8 +305,8 @@ class NgaClient:
             except NgaError as e:
                 if "访客不能" in str(e):
                     raise NgaError(NEED_LOGIN)
-                if "版面关闭" in str(e):
-                    raise NgaError(BOARD_CLOSED)
+                if _status_kind(str(e)):
+                    raise NgaError(_status_kind(str(e)))
                 # 只看楼主时 NGA 的 JSON 输出会在中途截断（每页固定位置），HTML 版完整
                 if "无法解析" not in str(e):
                     raise
