@@ -133,20 +133,10 @@ async function fetchPageApp(tid, page, authorid) {
   });
 }
 
-// 登录读取被打乱时改用游客身份读（请求不带 Cookie），游客也不行就把两边原因一起报出来
+// 游客读帖要带 guestJs Cookie，而浏览器请求没法只去掉登录 Cookie、保留 guestJs，所以手机上不能自动改用游客。
+// NGA 在任何地方退出登录都会让这个登录会话失效，之后这里会自动走游客 read.php
 async function guestOrThrow(tid, page, authorid, loginErr) {
-  try {
-    const q = `tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`;
-    const r = await fetchT(`/read.php?${q}&__output=11`, { credentials: "omit", cache: "no-store" });
-    const d = parseNgaJson(await r.text());
-    if (!d) throw new Error(`HTTP ${r.status}，返回内容无法解析`);
-    if (d.error) throw new Error(String(Array.isArray(d.error) ? d.error[0] : d.error[0]).replace(/^\d+:/, ""));
-    const data = d.data || d;
-    if (data.__T && data.__T.tid && String(data.__T.tid) !== String(tid)) throw new Error(WRONG_THREAD);
-    return normalize(data);
-  } catch (e) {
-    throw new Error(`${loginErr}；游客身份也读不到（${e.message}）`);
-  }
+  throw new Error(`${loginErr}。这是 NGA 登录状态读帖的 bug（官网登录也一样），在 NGA 官网或 App 里退出登录后，这里会自动用游客身份正常读取`);
 }
 
 async function fetchPage(tid, page, authorid) {

@@ -345,20 +345,20 @@ class NgaClient:
     def _page_guest(self, tid, page, authorid):
         g = getattr(self, "_guest", None)
         if g is None:
+            # 请求头要和主会话一样（尤其 Referer，没有它游客令牌会一直被判 403「访客不能直接访问」）
             g = self._guest = requests.Session()
-            g.headers["User-Agent"] = self.s.headers.get("User-Agent", "Mozilla/5.0")
+            g.headers.update(self.s.headers)
         url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11" + (f"&authorid={authorid}" if authorid else "")
         with self._net_slots:
             try:
-                for _ in range(2):
-                    r = g.get(url, timeout=15)
+                r = g.get(url, timeout=15)
+                text = r.content.decode("gbk", "ignore")
+                m = re.search(r"guestJs=([^;']+)", text)
+                if r.status_code == 403 and m:
+                    g.cookies.set("guestJs", m.group(1), domain="bbs.nga.cn", path="/")
+                    time.sleep(0.5)
+                    r = g.get(f"{url}&rand={random.randint(0, 999)}", timeout=15)
                     text = r.content.decode("gbk", "ignore")
-                    m = re.search(r"guestJs=([^;']+)", text)
-                    if r.status_code == 403 and m and '"error"' not in text[:40]:
-                        g.cookies.set("guestJs", m.group(1), domain="bbs.nga.cn", path="/")
-                        time.sleep(0.5)
-                        continue
-                    break
             except requests.RequestException as e:
                 raise NgaError(f"网络错误：{e}") from e
         try:
