@@ -45,7 +45,11 @@ class NgaError(Exception):
     pass
 
 
-WRONG_THREAD = "NGA 返回了别的帖子（NGA 登录状态下的问题），稍后再试，或退出登录用游客身份看"
+WRONG_THREAD = "NGA 返回了别的帖子（NGA 服务器的问题）"
+BOARD_CLOSED = "这个帖子所在的版面已关闭，NGA 不允许查看"
+NEED_LOGIN = "这个帖子需要登录 NGA 才能看，请先登录"
+# 12-02 起 App 接口也会串帖（实测 15%~45%），另有偶发的「帖子被删除」等错误码，每次独立，重试即可
+APP_RETRY_DELAYS = (0, 0.3, 0.6, 1.0, 1.5, 2.0)
 
 
 def _num(s):
@@ -249,12 +253,23 @@ class NgaClient:
 
         data = None
         if self.account:
-            try:
-                data = self._page_app(tid, page, authorid)
-            except NgaError as e:
-                # 「访客不能直接访问」= 登录已失效，退回 read.php；其他错误直接报，不去拿可能错位的 read.php
-                if "访客" not in str(e):
-                    raise
+            errs = []
+            for delay in APP_RETRY_DELAYS:
+                if delay:
+                    time.sleep(delay)
+                try:
+                    data = self._page_app(tid, page, authorid)
+                    break
+                except NgaError as e:
+                    # 「访客不能直接访问」= 登录已失效，退回 read.php
+                    if "访客" in str(e):
+                        errs = []
+                        break
+                    errs.append(str(e))
+            if data is None and errs:
+                if any("版面关闭" in m for m in errs):
+                    raise NgaError(BOARD_CLOSED)
+                raise NgaError(f"{errs[-1]}（已自动重试 {len(errs)} 次）")
         if data is None:
             url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11"
             if authorid:
@@ -265,6 +280,10 @@ class NgaClient:
                     raise NgaError(WRONG_THREAD)
                 data = self._normalize(raw, tid)
             except NgaError as e:
+                if "访客不能" in str(e):
+                    raise NgaError(NEED_LOGIN)
+                if "版面关闭" in str(e):
+                    raise NgaError(BOARD_CLOSED)
                 # 只看楼主时 NGA 的 JSON 输出会在中途截断（每页固定位置），HTML 版完整
                 if "无法解析" not in str(e):
                     raise

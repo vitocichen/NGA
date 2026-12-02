@@ -55,8 +55,17 @@ const isAtBottom = () => pageBottom() - window.scrollY < 40;
 const scrollToBottom = () => { window.scrollTo(0, pageBottom()); st.atBottom = true; };
 
 // ---------- 取数据（同源请求 NGA） ----------
+// iOS WebView 里请求偶尔挂住不返回，没有超时的话 st.loading 永远是 true，上拉刷新和翻页都会失效
+const FETCH_TIMEOUT = 15000;
+function fetchT(url, opt = {}) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), FETCH_TIMEOUT);
+  return fetch(url, { ...opt, signal: ac.signal })
+    .catch((e) => { throw e.name === "AbortError" ? new Error("NGA 响应超时") : e; })
+    .finally(() => clearTimeout(t));
+}
 async function ngaFetch(path) {
-  let r = await fetch(path, { credentials: "include", cache: "no-store" });
+  let r = await fetchT(path, { credentials: "include", cache: "no-store" });
   if (r.status === 403) {
     // 游客校验：拦截页里给出 guestJs 令牌，写入 Cookie 后重试（与 NGA 网页的做法一致）
     const html = await r.text();
@@ -64,7 +73,7 @@ async function ngaFetch(path) {
     if (!m) throw new Error("NGA 拒绝访问（403）");
     document.cookie = `guestJs=${m[1]}; path=/; max-age=3000`;
     await sleep(500);
-    r = await fetch(`${path}${path.includes("?") ? "&" : "?"}rand=${Math.floor(Math.random() * 1000)}`,
+    r = await fetchT(`${path}${path.includes("?") ? "&" : "?"}rand=${Math.floor(Math.random() * 1000)}`,
       { credentials: "include", cache: "no-store" });
   }
   if (!r.ok) {
@@ -85,13 +94,17 @@ function parseNgaJson(text) {
   try { return JSON.parse(body.replace(/[\u0000-\u001f]/g, " ")); } catch (e) { return null; }
 }
 
-// 2026-11-29 起，登录状态下 NGA 的 read.php（网页版和 JSON 都一样）会随机返回别的新帖，游客不受影响；
-// NGA App 用的 app_api.php 登录状态下正常（但不接受游客）。所以登录时走 App 接口，游客走 read.php，两边都核对帖号。
-const WRONG_THREAD = "NGA 返回了别的帖子（NGA 登录状态下的问题）。可以稍后再试，或在设置里退出登录，用游客身份看";
+// 2026-11-29 起，登录状态下 NGA 的 read.php 会随机返回别的新帖；12-02 起 App 接口 app_api.php 也会，
+// 实测 15%~45% 的请求串帖，另有偶发的「帖子被删除」等错误码，但每次独立，重试即可。
+// 游客 read.php 不串帖，但部分帖子（如默认帖）已不允许访客访问。登录时走 App 接口并重试，两边都核对帖号。
+const WRONG_THREAD = "NGA 返回了别的帖子（NGA 服务器的问题）";
+const BOARD_CLOSED = "这个帖子所在的版面已关闭，NGA 不允许查看";
+const NEED_LOGIN = "这个帖子需要登录 NGA 才能看：点右上角头像 → 登录 NGA";
+const APP_RETRY_MS = [0, 300, 600, 1000, 1500, 2000];
 async function fetchPageApp(tid, page, authorid) {
   const body = new URLSearchParams({ tid: String(tid), page: String(page) });
   if (authorid) body.set("authorid", String(authorid));
-  const r = await fetch("/app_api.php?__lib=post&__act=list", { method: "POST", credentials: "include", cache: "no-store", body });
+  const r = await fetchT("/app_api.php?__lib=post&__act=list", { method: "POST", credentials: "include", cache: "no-store", body });
   const d = parseNgaJson(await r.text());
   if (!d) throw new Error(`NGA App 接口返回内容无法解析（HTTP ${r.status}）`);
   if (d.code !== 0) throw new Error(d.msg || `NGA App 接口错误 ${d.code}`);
@@ -109,14 +122,29 @@ async function fetchPageApp(tid, page, authorid) {
 
 async function fetchPage(tid, page, authorid) {
   if (loggedUid()) {
-    try {
-      return await fetchPageApp(tid, page, authorid);
-    } catch (e) {
-      // 「访客不能直接访问」说明登录已失效，退回 read.php；其他错误直接报，不去拿可能错位的 read.php
-      if (!/访客/.test(e.message)) throw e;
+    const errs = [];
+    for (const ms of APP_RETRY_MS) {
+      if (ms) await sleep(ms);
+      try {
+        return await fetchPageApp(tid, page, authorid);
+      } catch (e) {
+        // 「访客不能直接访问」说明登录已失效，退回 read.php
+        if (/访客/.test(e.message)) { errs.length = 0; break; }
+        errs.push(e.message);
+      }
+    }
+    if (errs.length) {
+      if (errs.some((m) => /版面关闭/.test(m))) throw new Error(BOARD_CLOSED);
+      throw new Error(`${errs[errs.length - 1]}（已自动重试 ${errs.length} 次）`);
     }
   }
-  return fetchPageWeb(tid, page, authorid);
+  try {
+    return await fetchPageWeb(tid, page, authorid);
+  } catch (e) {
+    if (/访客不能/.test(e.message)) throw new Error(NEED_LOGIN);
+    if (/版面关闭/.test(e.message)) throw new Error(BOARD_CLOSED);
+    throw e;
+  }
 }
 
 async function fetchPageWeb(tid, page, authorid) {
@@ -594,12 +622,17 @@ async function loadOlder(gen, silent) {
 }
 
 async function refresh(manual) {
-  if (st.loading || !st.topic) return;
-  // 跳转浏览时页面和最新楼层之间隔着很多页：自动刷新跳过，手动刷新直接回到最新
-  if (st.jump) {
-    if (manual) start();
-    return;
+  // 加载失败（没有楼层或还停在上一个帖子的信息）时，手动刷新就是重新加载
+  if (manual && !st.loading && (!st.topic || st.topic.tid !== st.tid || !st.posts.size)) {
+    await start();
+    return st.posts.size ? 0 : -1;
   }
+  // 跳转浏览时页面和最新楼层之间隔着很多页：自动刷新跳过，手动刷新直接回到最新
+  if (st.jump && st.topic) {
+    if (manual) await start();
+    return manual ? 0 : undefined;
+  }
+  if (st.loading || !st.topic) return;
   try {
     const before = new Set(st.posts.keys());
     const last = await fetchPage(st.tid, "e", st.authorid);
@@ -1867,7 +1900,8 @@ function bindPull() {
     startY = null;
     dist = 0;
     if (e.touches.length !== 1 || st.pulling || sr.open || st.view === "user" || st.view === "boards" || (list() && lsr.q)) return;
-    const atEdge = list() ? window.scrollY <= 0 : (isAtBottom() && !st.jump && !st.loading);
+    // 跳转浏览时一到底就会自动加载更新的楼层，正在加载也允许上拉直接回到最新
+    const atEdge = list() ? window.scrollY <= 0 : (isAtBottom() && (!st.loading || st.jump));
     if (atEdge) startY = e.touches[0].clientY;
   }, { passive: true });
 
@@ -1878,7 +1912,7 @@ function bindPull() {
     if (dist < 12) return;
     st.pulling = true;
     if (!list()) $("#more").classList.add("pulling");
-    show(dist >= PULL_PX ? "松开立即刷新" : list() ? "继续下拉刷新" : "继续上拉刷新");
+    show(dist >= PULL_PX ? (!list() && st.jump ? "松开回到最新楼层" : "松开立即刷新") : list() ? "继续下拉刷新" : "继续上拉刷新");
   }, { passive: true });
 
   window.addEventListener("touchend", async () => {
