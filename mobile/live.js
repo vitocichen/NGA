@@ -133,10 +133,26 @@ async function fetchPageApp(tid, page, authorid) {
   });
 }
 
+// 登录读取被打乱时改用游客身份读（请求不带 Cookie），游客也不行就把两边原因一起报出来
+async function guestOrThrow(tid, page, authorid, loginErr) {
+  try {
+    const q = `tid=${tid}&page=${page}${authorid ? `&authorid=${authorid}` : ""}`;
+    const r = await fetchT(`/read.php?${q}&__output=11`, { credentials: "omit", cache: "no-store" });
+    const d = parseNgaJson(await r.text());
+    if (!d) throw new Error(`HTTP ${r.status}，返回内容无法解析`);
+    if (d.error) throw new Error(String(Array.isArray(d.error) ? d.error[0] : d.error[0]).replace(/^\d+:/, ""));
+    const data = d.data || d;
+    if (data.__T && data.__T.tid && String(data.__T.tid) !== String(tid)) throw new Error(WRONG_THREAD);
+    return normalize(data);
+  } catch (e) {
+    throw new Error(`${loginErr}；游客身份也读不到（${e.message}）`);
+  }
+}
+
 async function fetchPage(tid, page, authorid) {
   if (loggedUid()) {
     const wait = garble.until - Date.now();
-    if (wait > 0) throw new Error(garbledMsg(Math.ceil(wait / 1000)));
+    if (wait > 0) return guestOrThrow(tid, page, authorid, garbledMsg(Math.ceil(wait / 1000)));
     const errs = [];
     for (const ms of APP_RETRY_MS) {
       if (ms) await sleep(ms);
@@ -157,7 +173,7 @@ async function fetchPage(tid, page, authorid) {
       const cool = garble.cool;
       garble.until = Date.now() + cool * 1000;
       garble.cool = Math.min(cool * 2, 600);
-      throw new Error(garbledMsg(cool));
+      return guestOrThrow(tid, page, authorid, garbledMsg(cool));
     }
     if (errs.length) throw new Error(appFailure(errs));
   }

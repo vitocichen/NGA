@@ -280,7 +280,8 @@ class NgaClient:
         if self.account:
             wait = getattr(self, "_garble_until", 0) - time.time()
             if wait > 0:
-                raise NgaError(GARBLED.format(sec=math.ceil(wait)))
+                data = self._page_guest_or_raise(tid, page, authorid, GARBLED.format(sec=math.ceil(wait)))
+        if self.account and data is None:
             errs = []
             for delay in APP_RETRY_DELAYS:
                 if delay:
@@ -303,9 +304,10 @@ class NgaClient:
                     cool = getattr(self, "_garble_cool", GARBLE_COOL_MIN)
                     self._garble_until = time.time() + cool
                     self._garble_cool = min(cool * 2, GARBLE_COOL_MAX)
-                    raise NgaError(GARBLED.format(sec=cool))
-                raise NgaError(_app_failure(errs))
-            if data is not None:
+                    data = self._page_guest_or_raise(tid, page, authorid, GARBLED.format(sec=cool))
+                else:
+                    raise NgaError(_app_failure(errs))
+            elif data is not None:
                 self._garble_cool = GARBLE_COOL_MIN
         if data is None:
             url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11"
@@ -332,6 +334,44 @@ class NgaClient:
             self._harvested.add(tid)
             threading.Thread(target=self._harvest_names, args=(tid, data["page"]), daemon=True).start()
         return data
+
+    def _page_guest_or_raise(self, tid, page, authorid, login_err):
+        """登录读取被打乱时改用游客身份读（不带登录 Cookie 的独立会话），游客也不行就把两边原因一起报出来。"""
+        try:
+            return self._page_guest(tid, page, authorid)
+        except NgaError as e:
+            raise NgaError(f"{login_err}；游客身份也读不到（{e}）")
+
+    def _page_guest(self, tid, page, authorid):
+        g = getattr(self, "_guest", None)
+        if g is None:
+            g = self._guest = requests.Session()
+            g.headers["User-Agent"] = self.s.headers.get("User-Agent", "Mozilla/5.0")
+        url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11" + (f"&authorid={authorid}" if authorid else "")
+        with self._net_slots:
+            try:
+                for _ in range(2):
+                    r = g.get(url, timeout=15)
+                    text = r.content.decode("gbk", "ignore")
+                    m = re.search(r"guestJs=([^;']+)", text)
+                    if r.status_code == 403 and m and '"error"' not in text[:40]:
+                        g.cookies.set("guestJs", m.group(1), domain="bbs.nga.cn", path="/")
+                        time.sleep(0.5)
+                        continue
+                    break
+            except requests.RequestException as e:
+                raise NgaError(f"网络错误：{e}") from e
+        try:
+            d = json.loads(re.sub(r"^\s*window\.script_muti_get_var_store\s*=\s*", "", text), strict=False)
+        except ValueError:
+            raise NgaError(f"HTTP {r.status_code}，返回内容无法解析")
+        if isinstance(d, dict) and d.get("error"):
+            err = d["error"]
+            raise NgaError(re.sub(r"^\d+:", "", str(err[0] if isinstance(err, list) else err.get("0", err))))
+        raw = d.get("data", d)
+        if str((raw.get("__T") or {}).get("tid") or tid) != tid:
+            raise NgaError(WRONG_THREAD)
+        return self._normalize(raw, tid)
 
     def _page_app(self, tid, page, authorid):
         """登录状态读帖走 NGA App 接口：2026-11-29 起 read.php 登录状态下会随机返回别的新帖，App 接口正常（不接受游客）。"""
