@@ -28,7 +28,8 @@ else:
 DATA_DIR = os.path.join(BASE_DIR, "data")
 NAMES_FILE = os.path.join(DATA_DIR, "names.json")
 SEED_NAMES_FILE = os.path.join(RES_DIR, "seed_names.json")
-HARVEST_PAGES = 40
+# 打开帖子时后台扫最近几页收昵称。12-02 起 NGA 对请求密集的账号返回错乱帖子（疑似反爬），关掉以减少请求
+HARVEST_PAGES = 0
 SMILES_FILE = os.path.join(DATA_DIR, "smiles.json")
 COOKIE_FILE = os.path.join(DATA_DIR, "cookie.txt")
 
@@ -69,8 +70,11 @@ def _app_failure(errs):
         if kinds.count(k) * 2 >= len(kinds):
             return k
     return f"NGA 服务器不稳定，连续 {len(errs)} 次没读到这个帖子（最后一次：{errs[-1]}），稍后点重试"
-# 12-02 起 App 接口也会串帖（实测 15%~45%），另有偶发的「帖子被删除」等错误码，每次独立，重试即可
-APP_RETRY_DELAYS = (0, 0.3, 0.6, 1.0, 1.5, 2.0)
+# 12-02 起 App 接口也会串帖：上午 15%~45%、每次独立，重试即可；下午变成 100%（游客也被拒），重试只会加重。
+# 所以只少量重试，连续串帖就熔断一段时间不再请求，冷却时间逐次翻倍
+APP_RETRY_DELAYS = (0, 0.8, 2.0)
+GARBLE_COOL_MIN, GARBLE_COOL_MAX = 60, 600
+GARBLED = "NGA 正在给这个账号返回错乱的帖子（疑似请求太频繁被反爬），暂停读取 {sec} 秒后自动恢复"
 
 
 def _num(s):
@@ -274,6 +278,9 @@ class NgaClient:
 
         data = None
         if self.account:
+            wait = getattr(self, "_garble_until", 0) - time.time()
+            if wait > 0:
+                raise NgaError(GARBLED.format(sec=math.ceil(wait)))
             errs = []
             for delay in APP_RETRY_DELAYS:
                 if delay:
@@ -292,7 +299,14 @@ class NgaClient:
                     if len(last) == 3 and last[0] and last.count(last[0]) == 3:
                         break
             if data is None and errs:
+                if all(WRONG_THREAD in m for m in errs):
+                    cool = getattr(self, "_garble_cool", GARBLE_COOL_MIN)
+                    self._garble_until = time.time() + cool
+                    self._garble_cool = min(cool * 2, GARBLE_COOL_MAX)
+                    raise NgaError(GARBLED.format(sec=cool))
                 raise NgaError(_app_failure(errs))
+            if data is not None:
+                self._garble_cool = GARBLE_COOL_MIN
         if data is None:
             url = f"{HOST}/read.php?tid={tid}&page={page}&__output=11"
             if authorid:
@@ -314,7 +328,7 @@ class NgaClient:
         with self._cache_lock:
             self._cache[(tid, authorid, data["page"])] = (time.time(), data)
         self._flush_names()
-        if page == "e" and not authorid and tid not in self._harvested:
+        if HARVEST_PAGES and page == "e" and not authorid and tid not in self._harvested:
             self._harvested.add(tid)
             threading.Thread(target=self._harvest_names, args=(tid, data["page"]), daemon=True).start()
         return data

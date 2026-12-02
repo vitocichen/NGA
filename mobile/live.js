@@ -102,7 +102,11 @@ const BOARD_CLOSED = "这个帖子所在的版面已关闭，NGA 不允许查看
 const NEED_LOGIN = "这个帖子需要登录 NGA 才能看：点右上角头像 → 登录 NGA";
 const IN_REVIEW = "这个帖子正在 NGA 审核中，暂时看不了（帖主编辑后常会重新审核，过一会儿再点重试）";
 const DELETED = "这个帖子已被删除或暂时隐藏，暂时看不了";
-const APP_RETRY_MS = [0, 300, 600, 1000, 1500, 2000];
+// 上午串帖 15%~45%、每次独立，重试即可；下午变成 100%（游客也被拒），重试只会加重。
+// 所以只少量重试，连续串帖就熔断一段时间不再请求，冷却时间逐次翻倍（60 秒起，最长 10 分钟）
+const APP_RETRY_MS = [0, 800, 2000];
+const garble = { until: 0, cool: 60 };
+const garbledMsg = (sec) => `NGA 正在给这个账号返回错乱的帖子（疑似请求太频繁被反爬），暂停读取 ${sec} 秒后自动恢复`;
 // 帖子本身不可用的几种状态。NGA 串帖时也会随机返回别的帖子的这些状态，所以要看是否多数请求都一样
 const statusKind = (m) => (/版面关闭/.test(m) ? BOARD_CLOSED : /审核/.test(m) ? IN_REVIEW : /删除/.test(m) ? DELETED : "");
 function appFailure(errs) {
@@ -131,11 +135,15 @@ async function fetchPageApp(tid, page, authorid) {
 
 async function fetchPage(tid, page, authorid) {
   if (loggedUid()) {
+    const wait = garble.until - Date.now();
+    if (wait > 0) throw new Error(garbledMsg(Math.ceil(wait / 1000)));
     const errs = [];
     for (const ms of APP_RETRY_MS) {
       if (ms) await sleep(ms);
       try {
-        return await fetchPageApp(tid, page, authorid);
+        const d = await fetchPageApp(tid, page, authorid);
+        garble.cool = 60;
+        return d;
       } catch (e) {
         // 「访客不能直接访问」说明登录已失效，退回 read.php
         if (/访客/.test(e.message)) { errs.length = 0; break; }
@@ -144,6 +152,12 @@ async function fetchPage(tid, page, authorid) {
         const last = errs.slice(-3).map(statusKind);
         if (last.length === 3 && last[0] && last.every((k) => k === last[0])) break;
       }
+    }
+    if (errs.length && errs.every((m) => m === WRONG_THREAD)) {
+      const cool = garble.cool;
+      garble.until = Date.now() + cool * 1000;
+      garble.cool = Math.min(cool * 2, 600);
+      throw new Error(garbledMsg(cool));
     }
     if (errs.length) throw new Error(appFailure(errs));
   }
