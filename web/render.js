@@ -40,10 +40,11 @@ function jumpTargetOf(e, curTid) {
   if (e.target.closest(".at[data-uid], .uname[data-uid], a:not(.qjump), .pimg, summary")) return null;
   if (String(window.getSelection() || "")) return null;
   const el = e.target.closest(".qlink[data-jpid], a.qjump[data-jpid]");
-  if (!el || (el.dataset.jtid && el.dataset.jtid !== curTid)) return null;
+  if (!el || (el.dataset.jtid && String(el.dataset.jtid) !== String(curTid))) return null;
   const pid = el.dataset.jpid, page = parseInt(el.dataset.jpage, 10);
   if (pid === "0") return { lou: 0 };
-  return page ? { pid, page } : null;
+  if (!pid) return null;
+  return page ? { pid, page } : { pid };
 }
 function safeUrl(u) {
   u = u.trim().replace(/&amp;/g, "&");
@@ -54,6 +55,8 @@ function safeUrl(u) {
 function renderContent(src) {
   let s = String(src || "")
     .replace(/<br\s*\/?>/gi, "\n")
+    // NGA 的 App 接口把加粗写成 HTML <b>，先还原成 BBCode，后面才能认出「回复 / 引用」的跳转头
+    .replace(/<b>/gi, "[b]").replace(/<\/b>/gi, "[/b]")
     .replace(/<[^>]*>/g, "")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")

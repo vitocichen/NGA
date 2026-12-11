@@ -192,7 +192,8 @@ function updateFooter(text) {
   const chat = state.order === "chat";
   const f = chat ? $("#topText") : $("#footerText");
   const other = chat ? $("#footerText") : $("#topText");
-  other.textContent = chat && state.count && !state.to ? "已是最新 · 点「刷新」获取新回复" : "";
+  other.textContent = chat && state.count && !state.to ? "已是最新 · 点「刷新」获取新回复"
+    : !chat && !state.upDone ? "继续上滑加载更早的发言" : "";
   if (text) f.innerHTML = text;
   else if (state.loading) f.innerHTML = '<span class="spinner"></span>加载中…';
   else if (state.done) f.textContent = state.count ? (state.order === "asc" && !state.to ? "已经到最新了，点「刷新」获取新回复" : "没有更早的了") : "这个范围内没有发言";
@@ -216,7 +217,7 @@ async function startView(opts = {}) {
   $("#topText").textContent = "";
   $("#footerText").textContent = "";
   $("#main").scrollTop = 0;
-  Object.assign(state, { rendered: new Set(), count: 0, done: false, loading: true, pendingNew: 0, atBottom: true });
+  Object.assign(state, { rendered: new Set(), count: 0, done: false, upDone: true, loPage: 1, loading: true, pendingNew: 0, atBottom: true });
   $("#newBanner").classList.add("hidden");
   describeView();
   updateFooter('<span class="spinner"></span>正在读取帖子…');
@@ -233,6 +234,9 @@ async function startView(opts = {}) {
     else start = state.from ? await locate(state.from, gen) : 1;
     if (gen !== state.gen) return;
     state.cursor = start;
+    // 跳到中间某页时，上面还有更早的楼：往上翻要继续加载
+    state.loPage = start;
+    state.upDone = start <= 1 || state.order === "chat";
     state.loading = false;
     await loadMore();
     if (state.order === "chat" && gen === state.gen) scrollToBottom();
@@ -257,6 +261,11 @@ async function locate(ts, gen) {
   return d.page;
 }
 
+function topNear() {
+  if (!$("#main").clientHeight) return false;
+  const box = $("#main").getBoundingClientRect();
+  return $("#topSentinel").getBoundingClientRect().bottom > box.top - PREFETCH_PX;
+}
 function sentinelNear() {
   // 切到 A股量能时帖子区被隐藏，位置全是 0，会被误判为一直在顶部而无限往前加载
   if (!$("#main").clientHeight) return false;
@@ -305,6 +314,36 @@ async function loadMore() {
     }
   } catch (e) {
     updateFooter(`<span class="err">加载失败：${esc(e.message)}</span>　<a href="#" onclick="loadMore();return false">重试</a>`);
+    state.loading = false;
+    return;
+  }
+  state.loading = false;
+  updateFooter();
+  if (!state.upDone && topNear()) loadOlder();
+}
+
+// 跳到中间后往上翻：按页往前加载，插到顶部且不带动当前阅读位置
+async function loadOlder() {
+  if (state.order === "chat" || state.loading || state.upDone) return;
+  state.loading = true;
+  const gen = state.gen;
+  updateFooter();
+  try {
+    while (!state.upDone && gen === state.gen && topNear()) {
+      const batch = [];
+      for (let p = state.loPage - 1; batch.length < LOAD_BATCH && p >= 1; p--) batch.push(p);
+      if (!batch.length) { state.upDone = true; break; }
+      const pages = (await Promise.all(batch.map((p) => api("page", { tid: state.tid, page: p, authorid: state.authorid }))))
+        .sort((a, b) => a.page - b.page);
+      if (gen !== state.gen) return;
+      const posts = [];
+      for (const d of pages) { Object.assign(state.users, d.users); posts.push(...d.posts); }
+      prependKeepingView(posts);
+      state.loPage = pages[0].page;
+      if (state.loPage <= 1) state.upDone = true;
+    }
+  } catch (e) {
+    updateFooter(`<span class="err">加载失败：${esc(e.message)}</span>　<a href="#" onclick="loadOlder();return false">重试</a>`);
     state.loading = false;
     return;
   }
@@ -418,12 +457,17 @@ function currentRangeKey() {
   return b ? b.dataset.range : null;
 }
 
-function jumpTo(t) {
+async function jumpTo(t) {
   showThreadView();
   const inDom = (t.pid || !state.authorid) && findPost(t);
   if (inDom) {
     setJumpBack(viewSpot());
     return flashPost(inDom);
+  }
+  // 只看楼主时别人的楼不在页面上：先切回「全部」，再按 pid 定位页码
+  if (!t.page && t.pid) {
+    try { t = { ...t, page: (await api("pidpage", { pid: t.pid })).page }; }
+    catch (e) { return toast("没找到这条回复所在的页（可能已被删除）"); }
   }
   const back = { view: true, authorid: state.authorid, viewUser: state.viewUser, order: state.order,
     from: state.from, to: state.to, range: currentRangeKey() };
@@ -993,7 +1037,12 @@ function bind() {
     const mode = $("#newBanner").dataset.mode;
     if ((mode === "top" && $("#main").scrollTop < 40) || (mode === "bottom" && state.atBottom)) hideBanner();
     if (!posPending) { posPending = true; requestAnimationFrame(() => { posPending = false; updatePos(); }); }
+    // 停在顶部时继续往上滑，交叉监听不会再触发，这里主动补一次
+    if (state.order !== "chat" && !state.upDone && !state.loading && topNear()) loadOlder();
   });
+  $("#main").addEventListener("wheel", (e) => {
+    if (e.deltaY < 0 && state.order !== "chat" && !state.upDone && !state.loading && topNear()) loadOlder();
+  }, { passive: true });
   // 图片/表情加载会撑高内容，停在底部时继续贴底
   document.addEventListener("load", (e) => {
     if (!(e.target instanceof HTMLImageElement) || state.view !== "thread") return;
@@ -1033,8 +1082,10 @@ function bind() {
 
   new IntersectionObserver((ents) => { if (state.order !== "chat" && ents.some((x) => x.isIntersecting)) loadMore(); },
     { root: $("#main"), rootMargin: `0px 0px ${PREFETCH_PX}px 0px` }).observe($("#sentinel"));
-  new IntersectionObserver((ents) => { if (state.order === "chat" && ents.some((x) => x.isIntersecting)) loadMore(); },
-    { root: $("#main"), rootMargin: `${PREFETCH_PX}px 0px 0px 0px` }).observe($("#topSentinel"));
+  new IntersectionObserver((ents) => {
+    if (!ents.some((x) => x.isIntersecting)) return;
+    if (state.order === "chat") loadMore(); else loadOlder();
+  }, { root: $("#main"), rootMargin: `${PREFETCH_PX}px 0px 0px 0px` }).observe($("#topSentinel"));
 }
 
 function updatePos() {
